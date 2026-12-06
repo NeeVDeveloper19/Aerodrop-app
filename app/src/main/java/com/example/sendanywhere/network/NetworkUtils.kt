@@ -60,7 +60,8 @@ object NetworkUtils {
      * Supports multiple comma-separated regional relays; AeroDrop auto-selects the lowest-latency
      * relay for the sender and races all regions automatically when looking up a 6-digit key.
      */
-    const val DEFAULT_PUBLIC_RELAY_URL = "wss://aerodrop-relay.onrender.com"
+    const val DEFAULT_PUBLIC_RELAY_URL =
+        "wss://aerodrop-relay-7fc7.onrender.com, wss://determined-charisma-production.up.railway.app"
 
     fun resolveCandidateRelayUrls(userConfiguredUrl: String): List<String> {
         val custom = userConfiguredUrl

@@ -123,7 +123,7 @@ class TransferUtilsTest {
             NetworkUtils.resolveEffectiveRelayUrl("https://custom.relay.dev/")
         )
         assertEquals(
-            NetworkUtils.normalizeRelayWsUrl(NetworkUtils.DEFAULT_PUBLIC_RELAY_URL),
+            NetworkUtils.resolveCandidateRelayUrls("").first(),
             NetworkUtils.resolveEffectiveRelayUrl("   ")
         )
     }
@@ -199,10 +199,11 @@ class TransferUtilsTest {
 
     @Test
     fun resolveCandidateRelayUrls_mergesCustomCommaSeparatedAndDefaultRelays() {
+        val builtInDefaults = NetworkUtils.resolveCandidateRelayUrls("")
         val list = NetworkUtils.resolveCandidateRelayUrls("https://india.example.com, wss://sg.example.com/")
-        assertEquals(3, list.size)
+        assertEquals(2 + builtInDefaults.size, list.size)
         assertEquals("wss://india.example.com", list[0])
         assertEquals("wss://sg.example.com", list[1])
-        assertEquals(NetworkUtils.DEFAULT_PUBLIC_RELAY_URL, list[2])
+        assertEquals(builtInDefaults, list.drop(2))
     }
 }
