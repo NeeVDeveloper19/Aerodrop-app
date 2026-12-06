@@ -125,7 +125,11 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val dataUri = activeIntent.dataString
-                if (!dataUri.isNullOrBlank() && activeIntent.action == Intent.ACTION_VIEW) {
+                if (!dataUri.isNullOrBlank() &&
+                    activeIntent.action == Intent.ACTION_VIEW &&
+                    !activeIntent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)
+                ) {
+                    activeIntent.putExtra(EXTRA_INTENT_CONSUMED, true)
                     viewModel.handleIncomingShareLink(dataUri)
                 }
             }
@@ -308,6 +312,10 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) {
             onError("Saved in Downloads/AeroDrop")
         }
+    }
+
+    companion object {
+        private const val EXTRA_INTENT_CONSUMED = "aerodrop_intent_consumed"
     }
 }
 

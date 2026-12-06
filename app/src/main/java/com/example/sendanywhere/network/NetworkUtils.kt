@@ -18,7 +18,8 @@ data class ParsedShareInput(
     val code: String?,
     val relayWsUrl: String? = null,
     val directHttpUrl: String? = null,
-    val directUrls: List<String> = emptyList()
+    val directUrls: List<String> = emptyList(),
+    val autoAccept: Boolean = false
 )
 
 data class ByteRange(
@@ -61,7 +62,7 @@ object NetworkUtils {
      * relay for the sender and races all regions automatically when looking up a 6-digit key.
      */
     const val DEFAULT_PUBLIC_RELAY_URL =
-        "wss://determined-charisma-production.up.railway.app, wss://aerodrop-relay-7fc7.onrender.com"
+        "wss://aerodrop-relay-7fc7.onrender.com,wss://determined-charisma-production.up.railway.app"
 
     fun resolveCandidateRelayUrls(userConfiguredUrl: String): List<String> {
         val custom = userConfiguredUrl
@@ -234,22 +235,43 @@ object NetworkUtils {
         return "$httpBase/?code=$code"
     }
 
+    fun appendAutoAcceptParam(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return trimmed
+        if (Regex("(^|[?&])auto=(1|true)($|&)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+            return trimmed
+        }
+        val sep = if ('?' in trimmed) '&' else '?'
+        return "${trimmed}${sep}auto=1"
+    }
+
     fun parseShareInput(raw: String): ParsedShareInput {
         val trimmed = raw.trim()
         if (trimmed.isBlank()) return ParsedShareInput(null)
 
-        val codeFromParam = Regex("code=(\\d{6})").find(trimmed)?.groupValues?.getOrNull(1)
-        val codeFromPath = Regex("aerodrop://code/(\\d{6})").find(trimmed)?.groupValues?.getOrNull(1)
-        val digitsOnly = trimmed.filter { it.isDigit() }
+        val embeddedUrl = Regex("(https?://\\S+|wss?://\\S+|aerodrop://\\S+)", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+            ?.value
+            ?.trimEnd('.', ',', ')', ']', '>', '"', '\'')
+        val candidateUrl = when {
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("ws://", ignoreCase = true) ||
+                trimmed.startsWith("wss://", ignoreCase = true) ||
+                trimmed.startsWith("aerodrop://", ignoreCase = true) -> trimmed
+            else -> embeddedUrl
+        }
+
+        val codeTarget = candidateUrl ?: trimmed
+        val codeFromParam = Regex("code=(\\d{6})").find(codeTarget)?.groupValues?.getOrNull(1)
+        val codeFromPath = Regex("aerodrop://code/(\\d{6})").find(codeTarget)?.groupValues?.getOrNull(1)
+        val digitsOnly = codeTarget.filter { it.isDigit() }
         val fallbackCode = if (digitsOnly.length == 6) digitsOnly else null
         val code = codeFromParam ?: codeFromPath ?: fallbackCode
 
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://") ||
-            trimmed.startsWith("ws://") || trimmed.startsWith("wss://") ||
-            trimmed.startsWith("aerodrop://")
-        ) {
+        if (candidateUrl != null) {
             return runCatching {
-                val uri = URI(trimmed)
+                val uri = URI(candidateUrl)
                 val queryParams = uri.rawQuery
                     ?.split('&')
                     ?.mapNotNull { part ->
@@ -260,6 +282,9 @@ object NetworkUtils {
                     }
                     ?.toMap()
                     .orEmpty()
+
+                val autoAccept = queryParams["auto"] == "1" ||
+                    queryParams["auto"].equals("true", ignoreCase = true)
 
                 val directList = queryParams["direct"]
                     ?.split(',')
@@ -273,7 +298,8 @@ object NetworkUtils {
                         code = code,
                         relayWsUrl = relayParam?.let { normalizeRelayWsUrl(it) },
                         directHttpUrl = directList.firstOrNull(),
-                        directUrls = directList
+                        directUrls = directList,
+                        autoAccept = autoAccept
                     )
                 }
 
@@ -286,13 +312,22 @@ object NetworkUtils {
 
                 if (scheme == "http" && (isPrivateIp || port in 8765..8767)) {
                     val base = if (port > 0) "http://$host:$port" else "http://$host"
-                    ParsedShareInput(code = code, directHttpUrl = base, directUrls = listOf(base))
+                    ParsedShareInput(
+                        code = code,
+                        directHttpUrl = base,
+                        directUrls = listOf(base),
+                        autoAccept = autoAccept
+                    )
                 } else if (scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss") {
                     val wsScheme = if (scheme == "https" || scheme == "wss") "wss" else "ws"
                     val authority = if (port > 0) "$host:$port" else host
-                    ParsedShareInput(code = code, relayWsUrl = "$wsScheme://$authority")
+                    ParsedShareInput(
+                        code = code,
+                        relayWsUrl = "$wsScheme://$authority",
+                        autoAccept = autoAccept
+                    )
                 } else {
-                    ParsedShareInput(code = code)
+                    ParsedShareInput(code = code, autoAccept = autoAccept)
                 }
             }.getOrDefault(ParsedShareInput(code = code))
         }

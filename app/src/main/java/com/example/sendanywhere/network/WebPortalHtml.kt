@@ -103,6 +103,12 @@ object WebPortalHtml {
     <span class="pill">Liquid Glass Bridge</span>
   </div>
 
+  <div class="card" id="appBanner" style="display:none;border-color:rgba(48,209,88,0.45);background:linear-gradient(155deg, rgba(48,209,88,0.18), rgba(10,132,255,0.22));">
+    <h2 style="margin-bottom:4px;">Open Directly in AeroDrop App</h2>
+    <p style="margin-bottom:12px;">Tap below to accept and stream at full native Wi-Fi speed inside AeroDrop.</p>
+    <a id="openAppBtn" class="btn btn-dl" style="display:block;text-align:center;text-decoration:none;width:100%;">Open in AeroDrop App</a>
+  </div>
+
   <div class="card" id="receiveCard">
     <h2>Incoming Zero-Wait Stream</h2>
     <p>Connected directly to <strong>${escapeHtml(deviceName)}</strong>. No cloud upload wait — streams straight to your Apple or Desktop device.</p>
@@ -126,6 +132,31 @@ object WebPortalHtml {
 </div>
 
 <script>
+(function checkAndroidAppHandoff() {
+  const params = new URLSearchParams(location.search);
+  const code = (params.get('code') || '').replace(/\D/g, '').slice(0, 6);
+  const isAndroid = /Android/i.test(navigator.userAgent || '');
+  if (isAndroid && code.length === 6) {
+    const fallbackParams = new URLSearchParams(location.search);
+    fallbackParams.set('web', '1');
+    fallbackParams.delete('auto');
+    const fallbackUrl = location.origin + location.pathname + '?' + fallbackParams.toString();
+    const intentUrl = 'intent://code/' + code +
+      '?direct=' + encodeURIComponent(location.origin) +
+      '&auto=1#Intent;scheme=aerodrop;package=com.example.sendanywhere;S.browser_fallback_url=' +
+      encodeURIComponent(fallbackUrl) + ';end';
+    const banner = document.getElementById('appBanner');
+    const btn = document.getElementById('openAppBtn');
+    if (banner && btn) {
+      btn.href = intentUrl;
+      banner.style.display = 'block';
+    }
+    if (params.get('auto') === '1' && params.get('web') !== '1') {
+      try { window.location.replace(intentUrl); } catch (e) {}
+    }
+  }
+})();
+
 function fmtBytes(b) {
   if (!b || b <= 0) return '0 B';
   const u = ['B','KB','MB','GB']; let i = 0;

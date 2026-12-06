@@ -97,6 +97,13 @@ data class ActiveTransferSession(
         get() = if (totalBytes <= 0L) 0f else (transferredBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
 }
 
+data class HistoryFileItem(
+    val name: String,
+    val sizeBytes: Long,
+    val mimeType: String = "*/*",
+    val savedUri: Uri? = null
+)
+
 data class TransferHistoryItem(
     val id: String,
     val primaryFileName: String,
@@ -109,7 +116,8 @@ data class TransferHistoryItem(
     val timestampMillis: Long,
     val avgSpeedBytesPerSec: Long = 0L,
     val savedUri: Uri? = null,
-    val mimeType: String = "*/*"
+    val mimeType: String = "*/*",
+    val files: List<HistoryFileItem> = emptyList()
 )
 
 object FormatUtils {

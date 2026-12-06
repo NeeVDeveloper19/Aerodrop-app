@@ -148,6 +148,11 @@ function buildWebPortalHtml() {
     <div class="brand">AeroDrop</div>
     <span class="pill">Anywhere Live Stream</span>
   </div>
+  <div id="appBanner" class="card" style="display:none;border-color:rgba(48,209,88,0.45);background:linear-gradient(155deg, rgba(48,209,88,0.18), rgba(10,132,255,0.22));">
+    <div style="font-weight:800;font-size:17px;margin-bottom:4px;">Open Directly in AeroDrop App</div>
+    <div style="font-size:13px;color:var(--muted);margin-bottom:12px;">Tap below to accept and start streaming at full native speed inside AeroDrop.</div>
+    <a id="openAppBtn" class="btn btn-green" style="display:block;text-align:center;text-decoration:none;margin-top:0;">Open in AeroDrop App</a>
+  </div>
   <div class="card">
     <h2 style="margin:0 0 6px;">Receive Files From Anywhere</h2>
     <p style="margin:0 0 14px;color:var(--muted);font-size:14px;">Zero cloud wait. Enter the 6-digit key to preview and stream straight to your iPhone, Mac, or PC.</p>
@@ -162,8 +167,30 @@ function buildWebPortalHtml() {
 </div>
 <script>
 const params = new URLSearchParams(location.search);
-if (params.get('code')) {
-  document.getElementById('codeInput').value = params.get('code');
+const initialCode = (params.get('code') || '').replace(/\\D/g, '').slice(0, 6);
+const isAndroid = /Android/i.test(navigator.userAgent || '');
+if (initialCode) {
+  document.getElementById('codeInput').value = initialCode;
+  if (isAndroid) {
+    const relayWs = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+    const fallbackParams = new URLSearchParams(location.search);
+    fallbackParams.set('web', '1');
+    fallbackParams.delete('auto');
+    const fallbackUrl = location.origin + location.pathname + '?' + fallbackParams.toString();
+    const intentUrl = 'intent://code/' + initialCode +
+      '?relay=' + encodeURIComponent(relayWs) +
+      '&auto=1#Intent;scheme=aerodrop;package=com.example.sendanywhere;S.browser_fallback_url=' +
+      encodeURIComponent(fallbackUrl) + ';end';
+    const banner = document.getElementById('appBanner');
+    const openBtn = document.getElementById('openAppBtn');
+    if (banner && openBtn) {
+      openBtn.href = intentUrl;
+      banner.style.display = 'block';
+    }
+    if (params.get('auto') === '1' && params.get('web') !== '1') {
+      try { window.location.replace(intentUrl); } catch (e) {}
+    }
+  }
   setTimeout(joinOffer, 150);
 }
 function fmt(b){if(!b)return '0 B';const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++;}return b.toFixed(i>=2?2:1)+' '+u[i];}
@@ -244,8 +271,36 @@ async function acceptStream() {
 </html>`;
 }
 
+const DEFAULT_APP_FINGERPRINTS = [
+  "97:28:9E:AF:A3:36:03:6D:DF:6B:15:35:4F:8B:A7:28:96:BD:39:91:DF:C6:79:65:09:4B:95:C7:05:C4:C6:4C"
+];
+const EXTRA_FINGERPRINTS = (process.env.ASSET_LINKS_SHA256 || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const APP_FINGERPRINTS = Array.from(new Set([...DEFAULT_APP_FINGERPRINTS, ...EXTRA_FINGERPRINTS]));
+
 const server = http.createServer((req, res) => {
   const path = (req.url || "/").split("?")[0];
+  if (path === "/.well-known/assetlinks.json") {
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=3600"
+    });
+    res.end(
+      JSON.stringify([
+        {
+          relation: ["delegate_permission/common.handle_all_urls"],
+          target: {
+            namespace: "android_app",
+            package_name: "com.example.sendanywhere",
+            sha256_cert_fingerprints: APP_FINGERPRINTS
+          }
+        }
+      ])
+    );
+    return;
+  }
   if (path === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size, pipe: true }));

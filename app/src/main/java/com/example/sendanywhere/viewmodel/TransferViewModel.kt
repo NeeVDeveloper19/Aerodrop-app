@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.sendanywhere.model.ActiveTransferSession
 import com.example.sendanywhere.model.DevicePlatform
 import com.example.sendanywhere.model.FormatUtils
+import com.example.sendanywhere.model.HistoryFileItem
 import com.example.sendanywhere.model.IncomingTransferOffer
 import com.example.sendanywhere.model.NearbyPeer
 import com.example.sendanywhere.model.RelayTransportMode
@@ -222,6 +223,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val session = state.activeSession ?: return@update state
                 completedSession = session
                 val avgSpeed = if (elapsedMs > 0L) (session.totalBytes * 1000L) / elapsedMs else 0L
+                val historyFiles = session.files.map { f ->
+                    HistoryFileItem(
+                        name = f.name,
+                        sizeBytes = f.sizeBytes,
+                        mimeType = f.mimeType,
+                        savedUri = null
+                    )
+                }
                 val historyItem = TransferHistoryItem(
                     id = UUID.randomUUID().toString(),
                     primaryFileName = session.files.firstOrNull()?.name ?: "Files",
@@ -232,7 +241,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     peerName = session.peerName.ifBlank { session.peerPlatform.label },
                     peerPlatform = session.peerPlatform,
                     timestampMillis = System.currentTimeMillis(),
-                    avgSpeedBytesPerSec = avgSpeed
+                    avgSpeedBytesPerSec = avgSpeed,
+                    files = historyFiles
                 )
                 val updatedHistory = (listOf(historyItem) + state.history).take(MAX_HISTORY_ITEMS)
                 saveHistoryToPrefs(updatedHistory)
@@ -340,6 +350,19 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 savedUri = savedUris.firstOrNull(),
                 mimeType = primaryMime
             )
+            val historyFiles = offer.files.mapIndexed { idx, f ->
+                HistoryFileItem(
+                    name = f.name,
+                    sizeBytes = f.sizeBytes,
+                    mimeType = f.mimeType,
+                    savedUri = savedUris.getOrNull(idx)
+                )
+            }
+            val savedSnack = if (offer.files.size > 1) {
+                "Saved ${offer.files.size} files to Downloads/AeroDrop"
+            } else {
+                "Saved $primaryName to Downloads/AeroDrop"
+            }
             _uiState.update { state ->
                 val historyItem = TransferHistoryItem(
                     id = UUID.randomUUID().toString(),
@@ -353,7 +376,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     timestampMillis = System.currentTimeMillis(),
                     avgSpeedBytesPerSec = avgSpeed,
                     savedUri = savedUris.firstOrNull(),
-                    mimeType = primaryMime
+                    mimeType = primaryMime,
+                    files = historyFiles
                 )
                 val updatedHistory = (listOf(historyItem) + state.history).take(MAX_HISTORY_ITEMS)
                 saveHistoryToPrefs(updatedHistory)
@@ -366,7 +390,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         statusMessage = "Saved to Downloads/AeroDrop"
                     ),
                     history = updatedHistory,
-                    snackbarMessage = "Saved $primaryName to Downloads/AeroDrop"
+                    snackbarMessage = savedSnack
                 )
             }
         },
@@ -852,6 +876,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         val session = s.activeSession ?: return@update s
                         finishedSession = session
                         val avgSpeed = if (elapsedMs > 0L) (session.totalBytes * 1000L) / elapsedMs else 0L
+                        val historyFiles = session.files.map { f ->
+                            HistoryFileItem(
+                                name = f.name,
+                                sizeBytes = f.sizeBytes,
+                                mimeType = f.mimeType,
+                                savedUri = null
+                            )
+                        }
                         val item = TransferHistoryItem(
                             id = UUID.randomUUID().toString(),
                             primaryFileName = session.files.firstOrNull()?.name ?: "Files",
@@ -862,7 +894,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                             peerName = session.peerName.ifBlank { session.peerPlatform.label },
                             peerPlatform = session.peerPlatform,
                             timestampMillis = System.currentTimeMillis(),
-                            avgSpeedBytesPerSec = avgSpeed
+                            avgSpeedBytesPerSec = avgSpeed,
+                            files = historyFiles
                         )
                         val updatedHistory = (listOf(item) + s.history).take(MAX_HISTORY_ITEMS)
                         saveHistoryToPrefs(updatedHistory)
@@ -918,7 +951,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val parsed = NetworkUtils.parseShareInput(value)
         if ((parsed.relayWsUrl != null || parsed.directUrls.isNotEmpty() || parsed.directHttpUrl != null) && parsed.code != null) {
             _uiState.update { it.copy(receiveCodeInput = parsed.code) }
-            connectWithCode(value)
+            connectWithCode(value, autoAccept = parsed.autoAccept)
             return
         }
         val digitsOnly = (parsed.code ?: value.filter { it.isDigit() }).take(6)
@@ -929,14 +962,21 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val parsed = NetworkUtils.parseShareInput(rawLink)
         val code = parsed.code ?: return
         _selectedTab.value = MainTab.RECEIVE
+        val current = _uiState.value.activeSession
+        if (current != null && !current.isSender && current.code6Digit == code &&
+            (current.state == TransferState.STREAMING || current.state == TransferState.CONNECTING)
+        ) {
+            return
+        }
         _uiState.update { it.copy(receiveCodeInput = code) }
-        connectWithCode(rawLink)
+        connectWithCode(explicitInput = rawLink, autoAccept = true)
     }
 
-    fun connectWithCode(explicitInput: String? = null) {
+    fun connectWithCode(explicitInput: String? = null, autoAccept: Boolean = false) {
         val raw = explicitInput ?: _uiState.value.receiveCodeInput
         val parsed = NetworkUtils.parseShareInput(raw)
         val code = parsed.code
+        val shouldAutoAccept = autoAccept || parsed.autoAccept
         if (code == null || code.length != 6) {
             _uiState.update { it.copy(snackbarMessage = "Enter a valid 6-digit transfer key or share link.") }
             return
@@ -945,19 +985,35 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _uiState.update { it.copy(isLookingUpCode = true, receiveCodeInput = code) }
 
+            fun deliverOffer(offer: IncomingTransferOffer, transport: RelayTransportMode) {
+                val canAutoStart = shouldAutoAccept && _uiState.value.activeSession == null
+                if (canAutoStart) {
+                    _uiState.update {
+                        it.copy(
+                            isLookingUpCode = false,
+                            pendingIncomingOffer = offer,
+                            pendingOfferTransport = transport
+                        )
+                    }
+                    acceptPendingOffer()
+                } else {
+                    TransferNotificationManager.showIncomingOfferNotification(appContext, offer)
+                    _uiState.update {
+                        it.copy(
+                            isLookingUpCode = false,
+                            pendingIncomingOffer = offer,
+                            pendingOfferTransport = transport
+                        )
+                    }
+                }
+            }
+
             // 0. Probe any direct URLs embedded in the pasted link (LAN, UPnP external IP, or Global IPv6)
             val candidateDirectUrls = (parsed.directUrls + listOfNotNull(parsed.directHttpUrl)).distinct()
             if (candidateDirectUrls.isNotEmpty()) {
                 val directMatch = probeFirstReachableDirectOffer(candidateDirectUrls, code, timeoutMs = 1600L)
                 if (directMatch != null) {
-                    TransferNotificationManager.showIncomingOfferNotification(appContext, directMatch)
-                    _uiState.update {
-                        it.copy(
-                            isLookingUpCode = false,
-                            pendingIncomingOffer = directMatch,
-                            pendingOfferTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
-                        )
-                    }
+                    deliverOffer(directMatch, RelayTransportMode.LOCAL_WIFI_PORTAL)
                     return@launch
                 }
             }
@@ -968,14 +1024,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             for (peer in orderedPeers) {
                 val offer = localServer.fetchOfferFromPeer(peer.host, peer.port)
                 if (offer != null && offer.code == code) {
-                    TransferNotificationManager.showIncomingOfferNotification(appContext, offer)
-                    _uiState.update {
-                        it.copy(
-                            isLookingUpCode = false,
-                            pendingIncomingOffer = offer,
-                            pendingOfferTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
-                        )
-                    }
+                    deliverOffer(offer, RelayTransportMode.LOCAL_WIFI_PORTAL)
                     return@launch
                 }
             }
@@ -985,14 +1034,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             if (!localIp.isNullOrBlank()) {
                 val subnetOffer = localServer.scanLanSubnetForCode(localIp, code)
                 if (subnetOffer != null) {
-                    TransferNotificationManager.showIncomingOfferNotification(appContext, subnetOffer)
-                    _uiState.update {
-                        it.copy(
-                            isLookingUpCode = false,
-                            pendingIncomingOffer = subnetOffer,
-                            pendingOfferTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
-                        )
-                    }
+                    deliverOffer(subnetOffer, RelayTransportMode.LOCAL_WIFI_PORTAL)
                     return@launch
                 }
             }
@@ -1029,14 +1071,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     } else {
                         transport
                     }
-                    TransferNotificationManager.showIncomingOfferNotification(appContext, finalOffer)
-                    _uiState.update {
-                        it.copy(
-                            isLookingUpCode = false,
-                            pendingIncomingOffer = finalOffer,
-                            pendingOfferTransport = finalTransport
-                        )
-                    }
+                    deliverOffer(finalOffer, finalTransport)
                 },
                 onFailure = { err ->
                     _uiState.update {
@@ -1192,6 +1227,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         savedUri = savedUris.firstOrNull(),
                         mimeType = primaryMime
                     )
+                    val historyFiles = offer.files.mapIndexed { idx, f ->
+                        HistoryFileItem(
+                            name = f.name,
+                            sizeBytes = f.sizeBytes,
+                            mimeType = f.mimeType,
+                            savedUri = savedUris.getOrNull(idx)
+                        )
+                    }
                     val item = TransferHistoryItem(
                         id = UUID.randomUUID().toString(),
                         primaryFileName = primaryName,
@@ -1204,8 +1247,14 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         timestampMillis = System.currentTimeMillis(),
                         avgSpeedBytesPerSec = avgSpeed,
                         savedUri = savedUris.firstOrNull(),
-                        mimeType = primaryMime
+                        mimeType = primaryMime,
+                        files = historyFiles
                     )
+                    val doneSnack = if (offer.files.size > 1) {
+                        "Download complete! ${offer.files.size} files saved to Downloads/AeroDrop"
+                    } else {
+                        "Download complete! Saved to Downloads/AeroDrop"
+                    }
                     _uiState.update { s ->
                         val updatedHistory = (listOf(item) + s.history).take(MAX_HISTORY_ITEMS)
                         saveHistoryToPrefs(updatedHistory)
@@ -1218,7 +1267,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                                 statusMessage = "Downloaded to Downloads/AeroDrop"
                             ),
                             history = updatedHistory,
-                            snackbarMessage = "Download complete! Saved to Downloads/AeroDrop"
+                            snackbarMessage = doneSnack
                         )
                     }
                 },
@@ -1306,6 +1355,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         runCatching {
             val arr = JSONArray()
             items.take(MAX_HISTORY_ITEMS).forEach { item ->
+                val filesArr = JSONArray()
+                item.files.forEach { file ->
+                    filesArr.put(
+                        JSONObject().apply {
+                            put("name", file.name)
+                            put("sizeBytes", file.sizeBytes)
+                            put("mimeType", file.mimeType)
+                            put("savedUri", file.savedUri?.toString() ?: "")
+                        }
+                    )
+                }
                 arr.put(
                     JSONObject().apply {
                         put("id", item.id)
@@ -1320,6 +1380,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         put("avgSpeedBytesPerSec", item.avgSpeedBytesPerSec)
                         put("savedUri", item.savedUri?.toString() ?: "")
                         put("mimeType", item.mimeType)
+                        put("files", filesArr)
                     }
                 )
             }
@@ -1335,12 +1396,42 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val uriStr = obj.optString("savedUri", "")
+                    val primaryName = obj.optString("primaryFileName", "File")
+                    val primaryMime = obj.optString("mimeType", "*/*")
+                    val totalBytes = obj.optLong("totalBytes", 0L)
+                    val primaryUri = uriStr.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                    val filesJson = obj.optJSONArray("files")
+                    val parsedFiles = if (filesJson != null && filesJson.length() > 0) {
+                        buildList {
+                            for (j in 0 until filesJson.length()) {
+                                val fObj = filesJson.optJSONObject(j) ?: continue
+                                val fUriStr = fObj.optString("savedUri", "")
+                                add(
+                                    HistoryFileItem(
+                                        name = fObj.optString("name", "File"),
+                                        sizeBytes = fObj.optLong("sizeBytes", 0L),
+                                        mimeType = fObj.optString("mimeType", "*/*"),
+                                        savedUri = fUriStr.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        listOf(
+                            HistoryFileItem(
+                                name = primaryName,
+                                sizeBytes = totalBytes,
+                                mimeType = primaryMime,
+                                savedUri = primaryUri
+                            )
+                        )
+                    }
                     add(
                         TransferHistoryItem(
                             id = obj.optString("id", UUID.randomUUID().toString()),
-                            primaryFileName = obj.optString("primaryFileName", "File"),
-                            fileCount = obj.optInt("fileCount", 1),
-                            totalBytes = obj.optLong("totalBytes", 0L),
+                            primaryFileName = primaryName,
+                            fileCount = obj.optInt("fileCount", parsedFiles.size.coerceAtLeast(1)),
+                            totalBytes = totalBytes,
                             isSent = obj.optBoolean("isSent", false),
                             mode = runCatching { ShareMode.valueOf(obj.optString("mode")) }
                                 .getOrDefault(ShareMode.ANYWHERE),
@@ -1349,8 +1440,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                                 .getOrDefault(DevicePlatform.UNKNOWN),
                             timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis()),
                             avgSpeedBytesPerSec = obj.optLong("avgSpeedBytesPerSec", 0L),
-                            savedUri = uriStr.takeIf { it.isNotBlank() }?.let { Uri.parse(it) },
-                            mimeType = obj.optString("mimeType", "*/*")
+                            savedUri = primaryUri,
+                            mimeType = primaryMime,
+                            files = parsedFiles
                         )
                     )
                 }

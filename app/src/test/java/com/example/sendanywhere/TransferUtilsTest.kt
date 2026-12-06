@@ -206,4 +206,34 @@ class TransferUtilsTest {
         assertEquals("wss://sg.example.com", list[1])
         assertEquals(builtInDefaults, list.drop(2))
     }
+
+    @Test
+    fun appendAutoAcceptParam_appendsOnceWithoutDuplication() {
+        assertEquals(
+            "https://determined-charisma-production.up.railway.app/?code=482915&auto=1",
+            NetworkUtils.appendAutoAcceptParam("https://determined-charisma-production.up.railway.app/?code=482915")
+        )
+        assertEquals(
+            "https://determined-charisma-production.up.railway.app/?code=482915&auto=1",
+            NetworkUtils.appendAutoAcceptParam("https://determined-charisma-production.up.railway.app/?code=482915&auto=1")
+        )
+        assertEquals(
+            "aerodrop://code/123456?auto=1",
+            NetworkUtils.appendAutoAcceptParam("aerodrop://code/123456")
+        )
+    }
+
+    @Test
+    fun parseShareInput_extractsWhatsappMultiLineMessageAndAutoFlag() {
+        val whatsappMessage = """
+            Tap to receive 3 files (125.4 MB) directly in AeroDrop:
+            https://determined-charisma-production.up.railway.app/?code=839201&auto=1
+
+            6-Digit Key: 839201
+        """.trimIndent()
+        val parsed = NetworkUtils.parseShareInput(whatsappMessage)
+        assertEquals("839201", parsed.code)
+        assertEquals("wss://determined-charisma-production.up.railway.app", parsed.relayWsUrl)
+        assertTrue(parsed.autoAccept)
+    }
 }

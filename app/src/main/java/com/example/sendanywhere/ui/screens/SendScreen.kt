@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -56,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.example.sendanywhere.model.FormatUtils
 import com.example.sendanywhere.model.NearbyPeer
 import com.example.sendanywhere.model.ShareMode
+import com.example.sendanywhere.network.NetworkUtils
 import com.example.sendanywhere.ui.components.ActiveTransferProgressCard
 import com.example.sendanywhere.ui.components.GlassBentoCard
 import com.example.sendanywhere.ui.components.LiquidGlassTier
@@ -190,6 +192,22 @@ fun SendScreen(
 
                     if (qrBitmap != null) {
                         Spacer(modifier = Modifier.height(14.dp))
+                        val instantLink = remember(session.universalShareUrl) {
+                            NetworkUtils.appendAutoAcceptParam(session.universalShareUrl)
+                        }
+                        val buildShareMessage = {
+                            buildString {
+                                append("Tap to receive ")
+                                if (session.files.size == 1) {
+                                    append(session.files.first().name)
+                                } else {
+                                    append("${session.files.size} files")
+                                }
+                                append(" (${FormatUtils.formatBytes(session.totalBytes)}) directly in AeroDrop:\n")
+                                append(instantLink)
+                                append("\n\n6-Digit Key: ${session.code6Digit}")
+                            }
+                        }
                         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                             val isVeryNarrow = maxWidth < 290.dp
                             val qrSize = if (maxWidth < 320.dp) 96.dp else 112.dp
@@ -208,7 +226,7 @@ fun SendScreen(
                                     )
                                     Text(
                                         text = when {
-                                            session.localPortalUrl.startsWith("https://") -> "Global Apple / Web Link"
+                                            session.localPortalUrl.startsWith("https://") -> "Instant App & Web Link"
                                             session.localPortalUrl.startsWith("http://") -> "Apple / Web Instant Link"
                                             else -> "Direct P2P Share Link"
                                         },
@@ -216,48 +234,29 @@ fun SendScreen(
                                         textAlign = TextAlign.Center
                                     )
                                     Text(
-                                        text = session.universalShareUrl,
+                                        text = instantLink,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = CyberCyan,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                         textAlign = TextAlign.Center
                                     )
-                                    LiquidLensBox(
-                                        tier = LiquidGlassTier.ELEVATED_CONTROL,
-                                        cornerRadius = 999.dp,
-                                        onClick = {
-                                            val shareText = buildString {
-                                                append("Download my file(s) with AeroDrop!\n")
-                                                append("6-Digit Key: ${session.code6Digit}\n")
-                                                append("Link: ${session.universalShareUrl}")
-                                            }
-                                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "text/plain"
-                                                putExtra(Intent.EXTRA_TEXT, shareText)
-                                            }
-                                            context.startActivity(Intent.createChooser(intent, "Share Transfer Link"))
-                                        }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                                     ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Share,
-                                                contentDescription = null,
-                                                tint = CyberCyan,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                "Share Link",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.onBackground,
-                                                maxLines = 1,
-                                                softWrap = false
-                                            )
-                                        }
+                                        ShareViaWhatsAppPill(
+                                            onClick = { shareViaWhatsApp(context, buildShareMessage()) }
+                                        )
+                                        ShareViaSystemPill(
+                                            onClick = {
+                                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, buildShareMessage())
+                                                }
+                                                context.startActivity(Intent.createChooser(intent, "Share Transfer Link"))
+                                            }
+                                        )
                                     }
                                 }
                             } else {
@@ -275,11 +274,11 @@ fun SendScreen(
                                     )
                                     Column(
                                         modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Text(
                                             text = when {
-                                                session.localPortalUrl.startsWith("https://") -> "Global Apple / Web Link"
+                                                session.localPortalUrl.startsWith("https://") -> "Instant App & Web Link"
                                                 session.localPortalUrl.startsWith("http://") -> "Apple / Web Instant Link"
                                                 else -> "Direct P2P Share Link"
                                             },
@@ -288,47 +287,30 @@ fun SendScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = session.universalShareUrl,
+                                            text = instantLink,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = CyberCyan,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        LiquidLensBox(
-                                            tier = LiquidGlassTier.ELEVATED_CONTROL,
-                                            cornerRadius = 999.dp,
-                                            onClick = {
-                                                val shareText = buildString {
-                                                    append("Download my file(s) with AeroDrop!\n")
-                                                    append("6-Digit Key: ${session.code6Digit}\n")
-                                                    append("Link: ${session.universalShareUrl}")
-                                                }
-                                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_TEXT, shareText)
-                                                }
-                                                context.startActivity(Intent.createChooser(intent, "Share Transfer Link"))
-                                            }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.Share,
-                                                    contentDescription = null,
-                                                    tint = CyberCyan,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text(
-                                                    "Share Link",
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = MaterialTheme.colorScheme.onBackground,
-                                                    maxLines = 1,
-                                                    softWrap = false
-                                                )
-                                            }
+                                            ShareViaWhatsAppPill(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { shareViaWhatsApp(context, buildShareMessage()) }
+                                            )
+                                            ShareViaSystemPill(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                                        type = "text/plain"
+                                                        putExtra(Intent.EXTRA_TEXT, buildShareMessage())
+                                                    }
+                                                    context.startActivity(Intent.createChooser(intent, "Share Transfer Link"))
+                                                }
+                                            )
                                         }
                                     }
                                 }
@@ -734,4 +716,103 @@ private fun StepChip(num: String, label: String, modifier: Modifier = Modifier) 
             )
         }
     }
+}
+
+@Composable
+private fun ShareViaWhatsAppPill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidLensBox(
+        modifier = modifier,
+        tier = LiquidGlassTier.ELEVATED_CONTROL,
+        cornerRadius = 999.dp,
+        tintColor = EmeraldMint,
+        tintAlpha = 0.28f,
+        highlightBorder = true,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Chat,
+                contentDescription = "Share via WhatsApp",
+                tint = EmeraldMint,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = "WhatsApp",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShareViaSystemPill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidLensBox(
+        modifier = modifier,
+        tier = LiquidGlassTier.ELEVATED_CONTROL,
+        cornerRadius = 999.dp,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = "Share Link",
+                tint = CyberCyan,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = "Link",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun shareViaWhatsApp(context: android.content.Context, shareText: String) {
+    val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
+    for (pkg in packages) {
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareText)
+                setPackage(pkg)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+            // Try next WhatsApp package or fallback to chooser
+        }
+    }
+    val fallback = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, shareText)
+    }
+    context.startActivity(Intent.createChooser(fallback, "Share AeroDrop Link"))
 }
