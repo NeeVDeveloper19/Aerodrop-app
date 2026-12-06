@@ -78,6 +78,9 @@ class WifiDirectManager(context: Context) {
     private var currentActiveCode: String? = null
 
     @Volatile
+    private var connectedGroupSsid: String? = null
+
+    @Volatile
     private var pendingGroupDeferred: CompletableDeferred<WifiDirectGroupInfo?>? = null
 
     @Volatile
@@ -109,7 +112,20 @@ class WifiDirectManager(context: Context) {
                     val isConnected = netInfo?.isConnected == true
                     if (!isConnected) {
                         _connectedGroupOwnerIp.value = null
-                        _activeGroup.value = null
+                        connectedGroupSsid = null
+                        if (hasWifiDirectPermission()) {
+                            runCatching {
+                                manager?.requestGroupInfo(ch) { group ->
+                                    if (group == null || !group.isGroupOwner || group.networkName.isNullOrBlank()) {
+                                        _activeGroup.value = null
+                                    } else {
+                                        handleGroupSnapshot(group)
+                                    }
+                                }
+                            }
+                        } else {
+                            _activeGroup.value = null
+                        }
                         return
                     }
                     if (!hasWifiDirectPermission()) return
@@ -263,29 +279,51 @@ class WifiDirectManager(context: Context) {
         val deferred = CompletableDeferred<WifiDirectGroupInfo?>()
         pendingGroupDeferred = deferred
 
+        fun pollGroupUntilReady() {
+            scope.launch {
+                repeat(12) {
+                    if (deferred.isCompleted) return@launch
+                    delay(280L)
+                    mgr.requestGroupInfo(ch) { g -> handleGroupSnapshot(g) }
+                }
+            }
+        }
+
+        fun createLegacyGroup() {
+            runCatching {
+                mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = pollGroupUntilReady()
+                    override fun onFailure(reason: Int) {
+                        deferred.complete(null)
+                    }
+                })
+            }.onFailure {
+                deferred.complete(null)
+            }
+        }
+
         mgr.requestGroupInfo(ch) { existing ->
             if (existing != null && existing.isGroupOwner && !existing.networkName.isNullOrBlank()) {
                 handleGroupSnapshot(existing)
-            } else {
-                runCatching {
-                    mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() {
-                            scope.launch {
-                                repeat(10) {
-                                    if (deferred.isCompleted) return@launch
-                                    delay(300L)
-                                    mgr.requestGroupInfo(ch) { g -> handleGroupSnapshot(g) }
-                                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val config5G = build5GhzGroupConfig()
+                if (config5G != null) {
+                    runCatching {
+                        mgr.createGroup(ch, config5G, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() = pollGroupUntilReady()
+                            override fun onFailure(reason: Int) {
+                                // Some Wi-Fi chips reject explicit 5GHz/SSID config; fall back seamlessly.
+                                createLegacyGroup()
                             }
-                        }
-
-                        override fun onFailure(reason: Int) {
-                            deferred.complete(null)
-                        }
-                    })
-                }.onFailure {
-                    deferred.complete(null)
+                        })
+                    }.onFailure {
+                        createLegacyGroup()
+                    }
+                } else {
+                    createLegacyGroup()
                 }
+            } else {
+                createLegacyGroup()
             }
         }
 
@@ -297,11 +335,28 @@ class WifiDirectManager(context: Context) {
         return created
     }
 
+    private fun build5GhzGroupConfig(): WifiP2pConfig? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val tagChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val passChars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
+        val tag = "${tagChars.random()}${tagChars.random()}"
+        val pass = buildString {
+            repeat(12) { append(passChars.random()) }
+        }
+        return runCatching {
+            WifiP2pConfig.Builder()
+                .setNetworkName("DIRECT-$tag-AeroDrop")
+                .setPassphrase(pass)
+                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+                .build()
+        }.getOrNull()
+    }
+
     @SuppressLint("MissingPermission")
     suspend fun connectWithCredentials(
         ssid: String,
         passphrase: String,
-        timeoutMs: Long = 9000L
+        timeoutMs: Long = 5500L
     ): String? {
         val mgr = manager ?: return null
         if (!hasWifiDirectPermission()) return null
@@ -315,7 +370,15 @@ class WifiDirectManager(context: Context) {
         registerReceiverIfNeeded()
 
         val currentGo = _connectedGroupOwnerIp.value
-        if (!currentGo.isNullOrBlank()) return currentGo
+        if (!currentGo.isNullOrBlank() && connectedGroupSsid == ssid) {
+            return currentGo
+        }
+        if (!currentGo.isNullOrBlank() && connectedGroupSsid != ssid) {
+            runCatching { mgr.removeGroup(ch, null) }
+            _connectedGroupOwnerIp.value = null
+            connectedGroupSsid = null
+            delay(200L)
+        }
 
         val deferred = CompletableDeferred<String?>()
         pendingConnectDeferred = deferred
@@ -331,14 +394,15 @@ class WifiDirectManager(context: Context) {
             mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
                     scope.launch {
-                        repeat(14) {
+                        repeat(16) {
                             if (deferred.isCompleted) return@launch
-                            delay(450L)
+                            delay(320L)
                             mgr.requestConnectionInfo(ch) { info ->
                                 if (info?.groupFormed == true) {
                                     val ip = info.groupOwnerAddress?.hostAddress
                                         ?: WifiDirectGroupInfo.DEFAULT_GO_IP
                                     _connectedGroupOwnerIp.value = ip
+                                    connectedGroupSsid = ssid
                                     deferred.complete(ip)
                                 }
                             }
@@ -356,6 +420,9 @@ class WifiDirectManager(context: Context) {
 
         val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
         if (pendingConnectDeferred === deferred) pendingConnectDeferred = null
+        if (result != null) {
+            connectedGroupSsid = ssid
+        }
         return result
     }
 

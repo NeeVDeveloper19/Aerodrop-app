@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import com.example.sendanywhere.model.DevicePlatform
+import com.example.sendanywhere.model.ShareMode
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.NetworkInterface
@@ -364,5 +365,40 @@ object NetworkUtils {
         }
 
         return ParsedShareInput(code = code)
+    }
+
+    const val AUTO_HOTSPOT_MIN_SINGLE_FILE_BYTES = 4L * 1024L * 1024L
+
+    fun isDirectHotspotUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.contains(WifiDirectGroupInfo.DEFAULT_GO_IP)
+    }
+
+    fun shouldAutoSwitchToDirectHotspot(
+        autoHotspotBoost: Boolean,
+        shareMode: ShareMode,
+        sourceUrl: String?,
+        wdSsid: String?,
+        wdPass: String?,
+        totalBytes: Long,
+        fileCount: Int,
+        hasWifiDirectPermission: Boolean
+    ): Boolean {
+        if (!autoHotspotBoost || !hasWifiDirectPermission) return false
+        if (wdSsid.isNullOrBlank() || wdPass.isNullOrBlank()) return false
+        if (isDirectHotspotUrl(sourceUrl)) return false
+
+        // When no LAN URL is available (e.g., no shared Wi-Fi router), always use Direct Hotspot
+        // if we are in Nearby mode or have local direct credentials.
+        if (sourceUrl.isNullOrBlank()) {
+            return shareMode == ShareMode.NEARBY
+        }
+
+        // If on the same Wi-Fi LAN: tiny single-file transfers (< 4 MB) finish faster on the existing
+        // LAN connection than a ~1.5s P2P group join; larger or multi-file transfers switch to 5 GHz Direct Hotspot.
+        if (fileCount <= 1 && totalBytes in 1L until AUTO_HOTSPOT_MIN_SINGLE_FILE_BYTES) {
+            return false
+        }
+        return true
     }
 }

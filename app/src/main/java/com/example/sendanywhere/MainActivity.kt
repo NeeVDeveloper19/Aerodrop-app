@@ -299,6 +299,7 @@ class MainActivity : ComponentActivity() {
                     onOpenNfcSheet = { viewModel.toggleNfcSheet(show = true) },
                     onOpenTextNoteSheet = { viewModel.toggleTextNoteSheet(show = true) },
                     onEnableWifiDirect = viewModel::enableRouterFreeWifiDirectBoost,
+                    onToggleAutoHotspot = viewModel::toggleAutoHotspotBoost,
                     onClearHistory = viewModel::clearHistory
                 )
 
@@ -425,6 +426,7 @@ fun SendAnywhereAppShell(
     onOpenNfcSheet: () -> Unit = {},
     onOpenTextNoteSheet: () -> Unit = {},
     onEnableWifiDirect: () -> Unit = {},
+    onToggleAutoHotspot: (Boolean) -> Unit = {},
     onClearHistory: () -> Unit = {}
 ) {
     val density = LocalDensity.current
@@ -501,6 +503,7 @@ fun SendAnywhereAppShell(
                                     onOpenNfcSheet = onOpenNfcSheet,
                                     onOpenTextNoteSheet = onOpenTextNoteSheet,
                                     onEnableWifiDirect = onEnableWifiDirect,
+                                    onToggleAutoHotspot = onToggleAutoHotspot,
                                     onCopiedToast = onCopiedToast
                                 )
                                 MainTab.RECEIVE -> ReceiveScreen(
@@ -515,6 +518,7 @@ fun SendAnywhereAppShell(
                                     onInspectPeer = onInspectPeer,
                                     onOpenReceivedFile = onOpenLatestReceived,
                                     onEnableWifiDirect = onEnableWifiDirect,
+                                    onToggleAutoHotspot = onToggleAutoHotspot,
                                     onCopiedToast = onCopiedToast
                                 )
                                 MainTab.HISTORY -> HistoryScreen(

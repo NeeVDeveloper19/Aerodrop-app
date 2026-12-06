@@ -99,6 +99,7 @@ fun ReceiveScreen(
     onInspectPeer: (NearbyPeer) -> Unit,
     onOpenReceivedFile: () -> Unit,
     onEnableWifiDirect: () -> Unit = {},
+    onToggleAutoHotspot: (Boolean) -> Unit = {},
     onCopiedToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -555,6 +556,8 @@ fun ReceiveScreen(
                 isReceiveScreen = true,
                 isActive = isTabActive,
                 isWifiDirectActive = uiState.isWifiDirectGroupActive,
+                autoHotspotBoost = uiState.autoHotspotBoost,
+                onToggleAutoHotspot = onToggleAutoHotspot,
                 onEnableWifiDirect = onEnableWifiDirect,
                 onPeerClick = onInspectPeer,
                 onRefresh = onRefreshNearby

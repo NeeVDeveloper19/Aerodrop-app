@@ -37,6 +37,7 @@ data class TransferUiState(
     val isWifiConnected: Boolean = false,
     val isWifiDirectGroupActive: Boolean = false,
     val wifiDirectSsid: String? = null,
+    val autoHotspotBoost: Boolean = true,
     val nfcAvailability: NfcAvailability = NfcAvailability(hasHardware = false, isEnabled = false),
     val showNfcSheet: Boolean = false,
     val nfcWriteStatus: String? = null,
@@ -86,6 +87,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         engine.createAndAddTextNote(text, title, startImmediately)
     fun handleNfcTagInForeground(tag: Tag) = engine.handleNfcTagInForeground(tag)
     fun enableRouterFreeWifiDirectBoost() = engine.enableRouterFreeWifiDirectBoost()
+    fun toggleAutoHotspotBoost(enabled: Boolean) = engine.toggleAutoHotspotBoost(enabled)
     fun clearSnackbar() = engine.clearSnackbar()
     fun addSelectedUris(uris: List<Uri>) = engine.addSelectedUris(uris)
     fun removeSelectedFile(id: String) = engine.removeSelectedFile(id)

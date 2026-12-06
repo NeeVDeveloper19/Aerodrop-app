@@ -52,27 +52,52 @@ class NsdDiscoveryManager(context: Context) {
     @Volatile private var currentName: String = NetworkUtils.getDefaultDeviceName()
     @Volatile private var currentPort: Int = LocalPortalServer.DEFAULT_PORT
     @Volatile private var currentCode: String? = null
+    @Volatile private var currentWdSsid: String? = null
+    @Volatile private var currentWdPass: String? = null
 
     private var udpSenderJob: Job? = null
     private var udpReceiverJob: Job? = null
     private var resolveWorkerJob: Job? = null
     private var receiveSocket: DatagramSocket? = null
 
-    fun start(deviceName: String, port: Int, activeCode: String? = null) {
+    fun start(
+        deviceName: String,
+        port: Int,
+        activeCode: String? = null,
+        wdSsid: String? = currentWdSsid,
+        wdPass: String? = currentWdPass
+    ) {
         currentName = deviceName
         currentPort = port
         currentCode = activeCode
+        currentWdSsid = wdSsid
+        currentWdPass = wdPass
         acquireMulticastLock()
         ensureResolveWorker()
-        registerService(deviceName, port, activeCode)
+        registerService(deviceName, port, activeCode, wdSsid, wdPass)
         startDiscovery()
         startUdpLanDiscovery()
     }
 
-    fun registerService(deviceName: String, port: Int, activeCode: String? = null) {
+    fun updateWifiDirectCredentials(wdSsid: String?, wdPass: String?) {
+        if (currentWdSsid == wdSsid && currentWdPass == wdPass) return
+        currentWdSsid = wdSsid
+        currentWdPass = wdPass
+        registerService(currentName, currentPort, currentCode, wdSsid, wdPass)
+    }
+
+    fun registerService(
+        deviceName: String,
+        port: Int,
+        activeCode: String? = null,
+        wdSsid: String? = currentWdSsid,
+        wdPass: String? = currentWdPass
+    ) {
         currentName = deviceName
         currentPort = port
         currentCode = activeCode
+        currentWdSsid = wdSsid
+        currentWdPass = wdPass
         unregisterService()
         val manager = nsdManager ?: return
         val safeName = "SA_${deviceName.take(18)}_$instanceId"
@@ -86,6 +111,10 @@ class NsdDiscoveryManager(context: Context) {
                 setAttribute("id", instanceId)
                 if (!activeCode.isNullOrBlank()) {
                     setAttribute("code", activeCode)
+                }
+                if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+                    setAttribute("wdSsid", wdSsid)
+                    setAttribute("wdPass", wdPass)
                 }
             }
         }
@@ -172,6 +201,8 @@ class NsdDiscoveryManager(context: Context) {
                                     else -> DevicePlatform.UNKNOWN
                                 }
                                 val code = attrs["code"]?.decodeToString()
+                                val wdSsid = attrs["wdSsid"]?.decodeToString()?.takeIf { it.isNotBlank() }
+                                val wdPass = attrs["wdPass"]?.decodeToString()?.takeIf { it.isNotBlank() }
                                 val key = host
                                 peerMap[key] = NearbyPeer(
                                     id = key,
@@ -180,7 +211,9 @@ class NsdDiscoveryManager(context: Context) {
                                     port = info.port,
                                     platform = platform,
                                     isOfferingFiles = !code.isNullOrBlank(),
-                                    activeCode = code
+                                    activeCode = code,
+                                    wifiDirectSsid = wdSsid,
+                                    wifiDirectPass = wdPass
                                 )
                                 peerLastSeen[key] = System.currentTimeMillis()
                                 emitPeers()
@@ -208,7 +241,7 @@ class NsdDiscoveryManager(context: Context) {
                         bind(InetSocketAddress(UDP_DISCOVERY_PORT))
                     }
                     receiveSocket = sock
-                    val buf = ByteArray(1024)
+                    val buf = ByteArray(1536)
                     while (isActive) {
                         try {
                             val packet = DatagramPacket(buf, buf.size)
@@ -217,23 +250,8 @@ class NsdDiscoveryManager(context: Context) {
                             val localIp = NetworkUtils.getLocalIpAddress()
                             if (localIp != null && senderIp == localIp) continue
                             val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                            val json = runCatching { JSONObject(raw) }.getOrNull() ?: continue
-                            if (json.optString("id") == instanceId) continue
-                            val name = json.optString("name", senderIp)
-                            val port = json.optInt("port", LocalPortalServer.DEFAULT_PORT)
-                            val code = json.optString("code").takeIf { it.isNotBlank() }
-                            val platRaw = json.optString("platform", "ANDROID").uppercase()
-                            val platform = runCatching { DevicePlatform.valueOf(platRaw) }.getOrDefault(DevicePlatform.ANDROID)
-
-                            peerMap[senderIp] = NearbyPeer(
-                                id = senderIp,
-                                name = name,
-                                host = senderIp,
-                                port = port,
-                                platform = platform,
-                                isOfferingFiles = code != null,
-                                activeCode = code
-                            )
+                            val peer = parseUdpBeaconJson(raw, senderIp, instanceId) ?: continue
+                            peerMap[senderIp] = peer
                             peerLastSeen[senderIp] = System.currentTimeMillis()
                             emitPeers()
                         } catch (_: Exception) {
@@ -258,15 +276,14 @@ class NsdDiscoveryManager(context: Context) {
 
     private fun sendSingleUdpBeacon() {
         try {
-            val payload = JSONObject().apply {
-                put("id", instanceId)
-                put("name", currentName)
-                put("port", currentPort)
-                put("platform", DevicePlatform.ANDROID.name)
-                if (!currentCode.isNullOrBlank()) {
-                    put("code", currentCode)
-                }
-            }.toString().toByteArray(Charsets.UTF_8)
+            val payload = buildUdpBeaconJson(
+                instanceId = instanceId,
+                deviceName = currentName,
+                port = currentPort,
+                activeCode = currentCode,
+                wdSsid = currentWdSsid,
+                wdPass = currentWdPass
+            ).toByteArray(Charsets.UTF_8)
 
             DatagramSocket().use { sock ->
                 sock.broadcast = true
@@ -385,5 +402,53 @@ class NsdDiscoveryManager(context: Context) {
         const val SERVICE_TYPE = "_sendanywhere._tcp."
         const val UDP_DISCOVERY_PORT = 8768
         private const val PEER_TTL_MS = 10_000L
+
+        fun buildUdpBeaconJson(
+            instanceId: String,
+            deviceName: String,
+            port: Int,
+            activeCode: String?,
+            wdSsid: String? = null,
+            wdPass: String? = null
+        ): String = JSONObject().apply {
+            put("id", instanceId)
+            put("name", deviceName)
+            put("port", port)
+            put("platform", DevicePlatform.ANDROID.name)
+            if (!activeCode.isNullOrBlank()) {
+                put("code", activeCode)
+            }
+            if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+                put("wdSsid", wdSsid)
+                put("wdPass", wdPass)
+            }
+        }.toString()
+
+        fun parseUdpBeaconJson(
+            raw: String,
+            senderIp: String,
+            localInstanceId: String
+        ): NearbyPeer? {
+            val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            if (json.optString("id") == localInstanceId) return null
+            val name = json.optString("name", senderIp)
+            val port = json.optInt("port", LocalPortalServer.DEFAULT_PORT)
+            val code = json.optString("code").takeIf { it.isNotBlank() }
+            val wdSsid = json.optString("wdSsid").takeIf { it.isNotBlank() }
+            val wdPass = json.optString("wdPass").takeIf { it.isNotBlank() }
+            val platRaw = json.optString("platform", "ANDROID").uppercase()
+            val platform = runCatching { DevicePlatform.valueOf(platRaw) }.getOrDefault(DevicePlatform.ANDROID)
+            return NearbyPeer(
+                id = senderIp,
+                name = name,
+                host = senderIp,
+                port = port,
+                platform = platform,
+                isOfferingFiles = code != null,
+                activeCode = code,
+                wifiDirectSsid = wdSsid,
+                wifiDirectPass = wdPass
+            )
+        }
     }
 }

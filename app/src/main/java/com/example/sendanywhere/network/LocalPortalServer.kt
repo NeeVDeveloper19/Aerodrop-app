@@ -51,7 +51,7 @@ class OfferCancelledException(message: String) : IllegalStateException(message)
 class LocalPortalServer(
     private val context: Context,
     private val deviceNameProvider: () -> String,
-    private val onReceiverAccepted: (code: String, platform: DevicePlatform) -> Unit,
+    private val onReceiverAccepted: (code: String, platform: DevicePlatform, viaDirectHotspot: Boolean) -> Unit,
     private val onOutgoingProgress: (transferredBytes: Long, speedBytesPerSec: Long) -> Unit,
     private val onOutgoingCompleted: () -> Unit,
     private val onIncomingOfferDecision: suspend (IncomingTransferOffer) -> Boolean,
@@ -75,6 +75,12 @@ class LocalPortalServer(
 
     @Volatile
     private var offeredFiles: List<SelectedFileItem> = emptyList()
+
+    @Volatile
+    private var wifiDirectSsid: String? = null
+
+    @Volatile
+    private var wifiDirectPass: String? = null
 
     private val totalServedBytes = AtomicLong(0L)
     private val outgoingTickLock = Any()
@@ -120,9 +126,20 @@ class LocalPortalServer(
         return DEFAULT_PORT
     }
 
-    fun setOfferedFiles(code: String, files: List<SelectedFileItem>) {
+    fun updateWifiDirectCredentials(ssid: String?, pass: String?) {
+        wifiDirectSsid = ssid?.takeIf { it.isNotBlank() }
+        wifiDirectPass = pass?.takeIf { it.isNotBlank() }
+    }
+
+    fun setOfferedFiles(
+        code: String,
+        files: List<SelectedFileItem>,
+        wdSsid: String? = wifiDirectSsid,
+        wdPass: String? = wifiDirectPass
+    ) {
         activeCode = code
         offeredFiles = files
+        updateWifiDirectCredentials(wdSsid, wdPass)
         totalServedBytes.set(0L)
         outgoingCompletedFired.set(false)
         outgoingCancelled.set(false)
@@ -238,6 +255,8 @@ class LocalPortalServer(
                 val keepAlive = !wantsClose
                 val userAgent = headers["user-agent"]
                 val platform = NetworkUtils.detectPlatformFromUserAgent(userAgent)
+                val viaDirectHotspot = client.localAddress?.hostAddress == WifiDirectGroupInfo.DEFAULT_GO_IP ||
+                    client.inetAddress?.hostAddress?.startsWith("192.168.49.") == true
 
                 when {
                     method == "OPTIONS" -> {
@@ -264,7 +283,7 @@ class LocalPortalServer(
                     method == "POST" && pathOnly == "/api/accept" -> {
                         val reqCode = parseQueryParam(query, "code") ?: activeCode
                         if (reqCode == activeCode && offeredFiles.isNotEmpty()) {
-                            onReceiverAccepted(reqCode, platform)
+                            onReceiverAccepted(reqCode, platform, viaDirectHotspot)
                             val body = """{"accepted":true}""".toByteArray(Charsets.UTF_8)
                             writeResponseHeader(output, "200 OK", "application/json", body.size.toLong(), keepAlive = keepAlive)
                             output.write(body)
@@ -309,7 +328,7 @@ class LocalPortalServer(
                             if (!keepAlive) break
                             continue
                         }
-                        onReceiverAccepted(activeCode, platform)
+                        onReceiverAccepted(activeCode, platform, viaDirectHotspot)
                         val streamKeepAlive = keepAlive && targetFile.sizeBytes > 0L
                         activeOutgoingSockets.add(client)
                         try {
@@ -357,6 +376,13 @@ class LocalPortalServer(
         json.put("senderPlatform", DevicePlatform.ANDROID.name)
         val total = files.sumOf { it.sizeBytes }
         json.put("totalBytes", total)
+        val wdSsid = wifiDirectSsid
+        val wdPass = wifiDirectPass
+        if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+            json.put("wdSsid", wdSsid)
+            json.put("wdPass", wdPass)
+            json.put("wdIp", WifiDirectGroupInfo.DEFAULT_GO_IP)
+        }
         val arr = JSONArray()
         files.forEachIndexed { idx, item ->
             arr.put(
@@ -653,6 +679,8 @@ class LocalPortalServer(
                 }
             }
             if (code.length == 6 && files.isNotEmpty()) {
+                val wdSsid = json.optString("wdSsid").takeIf { it.isNotBlank() }
+                val wdPass = json.optString("wdPass").takeIf { it.isNotBlank() }
                 val offer = IncomingTransferOffer(
                     offerId = UUID.randomUUID().toString(),
                     code = code,
@@ -661,7 +689,9 @@ class LocalPortalServer(
                     files = files,
                     totalBytes = json.optLong("totalBytes", files.sumOf { it.sizeBytes }),
                     mode = ShareMode.NEARBY,
-                    sourceUrl = "http://$peerIp:$peerPort"
+                    sourceUrl = "http://$peerIp:$peerPort",
+                    wifiDirectSsid = wdSsid,
+                    wifiDirectPass = wdPass
                 )
                 onIncomingPeerPushOffer(offer)
             }
@@ -683,7 +713,9 @@ class LocalPortalServer(
         code: String,
         senderName: String,
         localPort: Int,
-        files: List<SelectedFileItem>
+        files: List<SelectedFileItem>,
+        wdSsid: String? = wifiDirectSsid,
+        wdPass: String? = wifiDirectPass
     ): Boolean = withContext(Dispatchers.IO) {
         try {
             val arr = JSONArray()
@@ -703,6 +735,10 @@ class LocalPortalServer(
                 put("port", localPort)
                 put("totalBytes", files.sumOf { it.sizeBytes })
                 put("files", arr)
+                if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+                    put("wdSsid", wdSsid)
+                    put("wdPass", wdPass)
+                }
             }.toString()
 
             val req = Request.Builder()
@@ -739,36 +775,16 @@ class LocalPortalServer(
                         val req = Request.Builder().url("http://$host:$DEFAULT_PORT/api/info").get().build()
                         probeClient.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) return@use
-                            val body = resp.body?.string() ?: return@use
+                            val body = resp.body.string()
                             val json = JSONObject(body)
-                            if (json.optBoolean("active", false) && json.optString("code") == code) {
-                                val arr = json.optJSONArray("files") ?: return@use
-                                val files = buildList {
-                                    for (idx in 0 until arr.length()) {
-                                        val obj = arr.getJSONObject(idx)
-                                        add(
-                                            RemoteFileDescriptor(
-                                                index = obj.optInt("index", idx),
-                                                name = obj.optString("name", "file_$idx"),
-                                                sizeBytes = obj.optLong("sizeBytes", 0L),
-                                                mimeType = obj.optString("mimeType", "application/octet-stream")
-                                            )
-                                        )
-                                    }
-                                }
-                                found.compareAndSet(
-                                    null,
-                                    IncomingTransferOffer(
-                                        offerId = UUID.randomUUID().toString(),
-                                        code = code,
-                                        senderName = json.optString("senderName", host),
-                                        senderPlatform = DevicePlatform.ANDROID,
-                                        files = files,
-                                        totalBytes = json.optLong("totalBytes", files.sumOf { it.sizeBytes }),
-                                        mode = ShareMode.NEARBY,
-                                        sourceUrl = "http://$host:$DEFAULT_PORT"
-                                    )
-                                )
+                            val parsedOffer = parseOfferFromInfoJson(
+                                json = json,
+                                sourceUrl = "http://$host:$DEFAULT_PORT",
+                                mode = ShareMode.NEARBY,
+                                fallbackSenderName = host
+                            )
+                            if (parsedOffer != null && parsedOffer.code == code) {
+                                found.compareAndSet(null, parsedOffer)
                             }
                         }
                     } catch (_: Exception) {
@@ -801,30 +817,11 @@ class LocalPortalServer(
                 if (!resp.isSuccessful) return@withContext null
                 val body = resp.body.string()
                 val json = JSONObject(body)
-                if (!json.optBoolean("active", false)) return@withContext null
-                val arr = json.optJSONArray("files") ?: return@withContext null
-                val files = buildList {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        add(
-                            RemoteFileDescriptor(
-                                index = obj.optInt("index", i),
-                                name = obj.optString("name", "file_$i"),
-                                sizeBytes = obj.optLong("sizeBytes", 0L),
-                                mimeType = obj.optString("mimeType", "application/octet-stream")
-                            )
-                        )
-                    }
-                }
-                IncomingTransferOffer(
-                    offerId = UUID.randomUUID().toString(),
-                    code = json.optString("code", ""),
-                    senderName = json.optString("senderName", cleanBase),
-                    senderPlatform = DevicePlatform.ANDROID,
-                    files = files,
-                    totalBytes = json.optLong("totalBytes", files.sumOf { it.sizeBytes }),
+                parseOfferFromInfoJson(
+                    json = json,
+                    sourceUrl = cleanBase,
                     mode = mode,
-                    sourceUrl = cleanBase
+                    fallbackSenderName = cleanBase
                 )
             }
         } catch (_: Exception) {
@@ -1080,5 +1077,45 @@ class LocalPortalServer(
 
     companion object {
         const val DEFAULT_PORT = 8765
+
+        fun parseOfferFromInfoJson(
+            json: JSONObject,
+            sourceUrl: String,
+            mode: ShareMode = ShareMode.NEARBY,
+            fallbackSenderName: String = sourceUrl
+        ): IncomingTransferOffer? {
+            if (!json.optBoolean("active", false)) return null
+            val arr = json.optJSONArray("files") ?: return null
+            val files = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        RemoteFileDescriptor(
+                            index = obj.optInt("index", i),
+                            name = obj.optString("name", "file_$i"),
+                            sizeBytes = obj.optLong("sizeBytes", 0L),
+                            mimeType = obj.optString("mimeType", "application/octet-stream")
+                        )
+                    )
+                }
+            }
+            if (files.isEmpty()) return null
+            val wdSsid = json.optString("wdSsid").takeIf { it.isNotBlank() }
+            val wdPass = json.optString("wdPass").takeIf { it.isNotBlank() }
+            return IncomingTransferOffer(
+                offerId = UUID.randomUUID().toString(),
+                code = json.optString("code", ""),
+                senderName = json.optString("senderName", fallbackSenderName),
+                senderPlatform = runCatching {
+                    DevicePlatform.valueOf(json.optString("senderPlatform", "ANDROID"))
+                }.getOrDefault(DevicePlatform.ANDROID),
+                files = files,
+                totalBytes = json.optLong("totalBytes", files.sumOf { it.sizeBytes }),
+                mode = mode,
+                sourceUrl = sourceUrl,
+                wifiDirectSsid = wdSsid,
+                wifiDirectPass = wdPass
+            )
+        }
     }
 }

@@ -92,6 +92,7 @@ fun SendScreen(
     onOpenNfcSheet: () -> Unit = {},
     onOpenTextNoteSheet: () -> Unit = {},
     onEnableWifiDirect: () -> Unit = {},
+    onToggleAutoHotspot: (Boolean) -> Unit = {},
     onCopiedToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -120,6 +121,8 @@ fun SendScreen(
             ZeroWaitPipelineBanner(
                 mode = uiState.shareMode,
                 isGlobalRelayConfigured = uiState.isGlobalRelayConfigured,
+                autoHotspotBoost = uiState.autoHotspotBoost,
+                onToggleAutoHotspot = onToggleAutoHotspot,
                 onConfigureRelay = onOpenRelaySetup
             )
         }
@@ -803,6 +806,8 @@ fun SendScreen(
                     isReceiveScreen = false,
                     hasSelectedFiles = uiState.selectedFiles.isNotEmpty(),
                     isWifiDirectActive = uiState.isWifiDirectGroupActive,
+                    autoHotspotBoost = uiState.autoHotspotBoost,
+                    onToggleAutoHotspot = onToggleAutoHotspot,
                     onEnableWifiDirect = onEnableWifiDirect,
                     onPeerClick = onInspectPeer,
                     onRefresh = onRefreshNearby

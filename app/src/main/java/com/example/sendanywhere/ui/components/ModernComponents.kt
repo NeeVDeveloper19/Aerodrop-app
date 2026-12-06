@@ -122,6 +122,7 @@ import com.example.sendanywhere.model.DevicePlatform
 import com.example.sendanywhere.model.FormatUtils
 import com.example.sendanywhere.model.IncomingTransferOffer
 import com.example.sendanywhere.model.NearbyPeer
+import com.example.sendanywhere.model.RelayTransportMode
 import com.example.sendanywhere.model.ShareMode
 import com.example.sendanywhere.model.TransferState
 import com.example.sendanywhere.nfc.NfcAvailability
@@ -594,6 +595,8 @@ fun ModeSegmentedPill(
 fun ZeroWaitPipelineBanner(
     mode: ShareMode,
     isGlobalRelayConfigured: Boolean = false,
+    autoHotspotBoost: Boolean = true,
+    onToggleAutoHotspot: ((Boolean) -> Unit)? = null,
     onConfigureRelay: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -602,7 +605,11 @@ fun ZeroWaitPipelineBanner(
         modifier = modifier.fillMaxWidth(),
         tier = LiquidGlassTier.PRIMARY_CARD,
         cornerRadius = 22.dp,
-        tintColor = if (mode == ShareMode.ANYWHERE && isGlobalRelayConfigured) EmeraldMint else LiquidBlue,
+        tintColor = if ((mode == ShareMode.ANYWHERE && isGlobalRelayConfigured) || (mode == ShareMode.NEARBY && autoHotspotBoost)) {
+            EmeraldMint
+        } else {
+            LiquidBlue
+        },
         tintAlpha = 0.18f,
         onClick = onConfigureRelay
     ) {
@@ -628,6 +635,7 @@ fun ZeroWaitPipelineBanner(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = when {
+                        mode == ShareMode.NEARBY && autoHotspotBoost -> "Auto 5GHz Hotspot + Wi-Fi"
                         mode == ShareMode.NEARBY -> "Instant Wi-Fi + Apple Web Bridge"
                         isGlobalRelayConfigured -> "Zero-Wait Global Stream Ready"
                         else -> "Zero-Wait Direct & Anywhere Stream"
@@ -639,13 +647,38 @@ fun ZeroWaitPipelineBanner(
                 )
                 Text(
                     text = when {
-                        mode == ShareMode.NEARBY -> "Full Wi-Fi / Hotspot speed to nearby Android, iPhone, iPad, or Mac."
-                        isGlobalRelayConfigured -> "Auto-upgrades to direct P2P or streams live worldwide with 0 cloud storage."
-                        else -> "Direct IPv6 / Router P2P + Wi-Fi. Share your 6-digit key or smart link."
+                        mode == ShareMode.NEARBY && autoHotspotBoost ->
+                            "Auto-connects 5GHz Direct Hotspot on same Wi-Fi to bypass slow routers."
+                        mode == ShareMode.NEARBY ->
+                            "Full Wi-Fi / Hotspot speed to nearby Android, iPhone, iPad, or Mac."
+                        isGlobalRelayConfigured ->
+                            "Auto-upgrades to direct P2P or streams live worldwide with 0 cloud storage."
+                        else ->
+                            "Direct IPv6 / Router P2P + Wi-Fi. Share your 6-digit key or smart link."
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            if (mode == ShareMode.NEARBY && onToggleAutoHotspot != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                LiquidLensBox(
+                    tier = LiquidGlassTier.SUBTLE_INSET,
+                    cornerRadius = 999.dp,
+                    tintColor = if (autoHotspotBoost) EmeraldMint else Color.Unspecified,
+                    tintAlpha = if (autoHotspotBoost) 0.24f else null,
+                    highlightBorder = autoHotspotBoost,
+                    onClick = { onToggleAutoHotspot(!autoHotspotBoost) }
+                ) {
+                    Text(
+                        text = if (autoHotspotBoost) "5GHz Auto" else "Wi-Fi Only",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (autoHotspotBoost) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }
@@ -760,6 +793,8 @@ fun RadarScannerCard(
     isActive: Boolean = true,
     hasSelectedFiles: Boolean = false,
     isWifiDirectActive: Boolean = false,
+    autoHotspotBoost: Boolean = true,
+    onToggleAutoHotspot: ((Boolean) -> Unit)? = null,
     onEnableWifiDirect: (() -> Unit)? = null,
     onPeerClick: (NearbyPeer) -> Unit,
     onRefresh: () -> Unit
@@ -782,7 +817,7 @@ fun RadarScannerCard(
                     text = if (!isReceiveScreen && hasSelectedFiles && peers.isNotEmpty()) {
                         "Tap any device below to send your selected files directly"
                     } else {
-                        "Wi-Fi + 5GHz Wi-Fi Direct + BLE Proximity Radar"
+                        "Wi-Fi + 5GHz Direct Hotspot + BLE Proximity Radar"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -815,6 +850,53 @@ fun RadarScannerCard(
                     }
                 ) {
                     Text("Refresh", color = CyberCyan, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+
+        if (onToggleAutoHotspot != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            LiquidLensBox(
+                modifier = Modifier.fillMaxWidth(),
+                tier = LiquidGlassTier.SUBTLE_INSET,
+                cornerRadius = 14.dp,
+                tintColor = if (autoHotspotBoost) EmeraldMint else Color.Unspecified,
+                tintAlpha = if (autoHotspotBoost) 0.14f else null,
+                onClick = { onToggleAutoHotspot(!autoHotspotBoost) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            tint = if (autoHotspotBoost) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (autoHotspotBoost) {
+                                "Auto 5GHz Direct Hotspot • Router Bypassed"
+                            } else {
+                                "Auto 5GHz Direct Hotspot Off • Wi-Fi LAN"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (autoHotspotBoost) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (autoHotspotBoost) "ON" else "OFF",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
+                        color = if (autoHotspotBoost) EmeraldMint else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -1006,10 +1088,13 @@ fun ActiveTransferProgressCard(
                         },
                         style = MaterialTheme.typography.titleMedium
                     )
+                    val isDirectHotspot = session.transportMode == RelayTransportMode.WIFI_DIRECT_HOTSPOT
                     Text(
                         text = session.transportMode.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CyberCyan
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (isDirectHotspot) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        color = if (isDirectHotspot) EmeraldMint else CyberCyan
                     )
                 }
             }

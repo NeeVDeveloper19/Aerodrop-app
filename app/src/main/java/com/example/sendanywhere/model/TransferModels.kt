@@ -30,6 +30,7 @@ enum class TransferState {
 
 enum class RelayTransportMode(val label: String) {
     LOCAL_WIFI_PORTAL("Direct Multi-Stream P2P"),
+    WIFI_DIRECT_HOTSPOT("5GHz Direct Hotspot • Router Bypassed"),
     CLOUD_P2P_RELAY("Zero-Wait Multi-Stream Relay"),
     ON_DEVICE_LOOPBACK("Same-Device / LAN Bridge")
 }

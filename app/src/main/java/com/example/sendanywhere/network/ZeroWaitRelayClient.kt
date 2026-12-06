@@ -454,7 +454,9 @@ class ZeroWaitRelayClient(
         code: String,
         senderName: String,
         files: List<SelectedFileItem>,
-        directUrls: List<String>
+        directUrls: List<String>,
+        wdSsid: String? = null,
+        wdPass: String? = null
     ): JSONObject = JSONObject().apply {
         put("type", "OFFER")
         put("code", code)
@@ -462,6 +464,10 @@ class ZeroWaitRelayClient(
         put("senderPlatform", DevicePlatform.ANDROID.name)
         put("totalBytes", files.sumOf { it.sizeBytes })
         put("directUrls", JSONArray(directUrls))
+        if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+            put("wdSsid", wdSsid)
+            put("wdPass", wdPass)
+        }
         put("files", JSONArray().apply {
             files.forEachIndexed { idx, f ->
                 put(JSONObject().apply {
@@ -480,6 +486,8 @@ class ZeroWaitRelayClient(
         senderName: String,
         files: List<SelectedFileItem>,
         directUrls: List<String> = emptyList(),
+        wdSsid: String? = null,
+        wdPass: String? = null,
         enablePreStage: Boolean = true,
         onPreStageProgress: (uploadedBytes: Long, targetBytes: Long) -> Unit = { _, _ -> },
         onTransportModeResolved: (RelayTransportMode) -> Unit,
@@ -503,6 +511,9 @@ class ZeroWaitRelayClient(
             )
         ) {
             preStageProgressCallback = onPreStageProgress
+            if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+                updateDirectUrls(code, directUrls, wdSsid, wdPass)
+            }
             return
         }
 
@@ -540,7 +551,7 @@ class ZeroWaitRelayClient(
                 return
             }
 
-        val offerJson = buildOfferJson(code, senderName, files, directUrls)
+        val offerJson = buildOfferJson(code, senderName, files, directUrls, wdSsid, wdPass)
         lastOfferPayload = offerJson
         lastSenderConfig = SenderSessionConfig(
             req = req,
@@ -1021,11 +1032,20 @@ class ZeroWaitRelayClient(
         }
     }
 
-    fun updateDirectUrls(code: String, directUrls: List<String>) {
+    fun updateDirectUrls(
+        code: String,
+        directUrls: List<String>,
+        wdSsid: String? = null,
+        wdPass: String? = null
+    ) {
         val current = lastOfferPayload ?: return
         if (current.optString("code") != code) return
         val updated = JSONObject(current.toString()).apply {
             put("directUrls", JSONArray(directUrls))
+            if (!wdSsid.isNullOrBlank() && !wdPass.isNullOrBlank()) {
+                put("wdSsid", wdSsid)
+                put("wdPass", wdPass)
+            }
         }
         lastOfferPayload = updated
         activeWebSocket?.send(updated.toString())
@@ -1274,6 +1294,8 @@ class ZeroWaitRelayClient(
                                 }
                             }
                         }
+                        val wdSsid = msg.optString("wdSsid").takeIf { it.isNotBlank() }
+                        val wdPass = msg.optString("wdPass").takeIf { it.isNotBlank() }
                         val offer = IncomingTransferOffer(
                             offerId = UUID.randomUUID().toString(),
                             code = code,
@@ -1284,7 +1306,9 @@ class ZeroWaitRelayClient(
                             files = files,
                             totalBytes = msg.optLong("totalBytes", files.sumOf { it.sizeBytes }),
                             mode = ShareMode.ANYWHERE,
-                            directUrls = directUrls
+                            directUrls = directUrls,
+                            wifiDirectSsid = wdSsid,
+                            wifiDirectPass = wdPass
                         )
                         if (settled.compareAndSet(false, true)) {
                             timeoutJob.cancel()

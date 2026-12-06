@@ -341,4 +341,120 @@ class TransferUtilsTest {
         val decodedRest = String(readPayload, 5, nlen - 5, Charsets.UTF_8)
         assertEquals(shareUrl.removePrefix("https://"), decodedRest)
     }
+
+    @Test
+    fun shouldAutoSwitchToDirectHotspot_routesBySizeNetworkAndPermissions() {
+        val shareModeNearby = com.example.sendanywhere.model.ShareMode.NEARBY
+        val shareModeAnywhere = com.example.sendanywhere.model.ShareMode.ANYWHERE
+
+        // Tiny single file (< 4 MB) on existing Wi-Fi LAN stays on LAN
+        assertEquals(
+            false,
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeNearby,
+                sourceUrl = "http://192.168.1.25:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 1024L * 1024L,
+                fileCount = 1,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Large single file (>= 4 MB) on shared Wi-Fi upgrades to 5GHz Direct Hotspot
+        assertTrue(
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeNearby,
+                sourceUrl = "http://192.168.1.25:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 12L * 1024L * 1024L,
+                fileCount = 1,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Multiple small files on shared Wi-Fi also upgrade to 5GHz Direct Hotspot
+        assertTrue(
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeNearby,
+                sourceUrl = "http://192.168.1.25:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 1500L * 1024L,
+                fileCount = 3,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Already on 192.168.49.1 should not re-trigger upgrade
+        assertEquals(
+            false,
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeNearby,
+                sourceUrl = "http://192.168.49.1:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 50L * 1024L * 1024L,
+                fileCount = 1,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Anywhere mode on remote cellular (no LAN URL) must NOT waste time probing Wi-Fi Direct
+        assertEquals(
+            false,
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeAnywhere,
+                sourceUrl = null,
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 50L * 1024L * 1024L,
+                fileCount = 1,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Anywhere mode when both devices ARE confirmed on the same LAN upgrades to 5GHz Direct Hotspot
+        assertTrue(
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = true,
+                shareMode = shareModeAnywhere,
+                sourceUrl = "http://192.168.1.25:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 25L * 1024L * 1024L,
+                fileCount = 1,
+                hasWifiDirectPermission = true
+            )
+        )
+
+        // Toggle OFF disables auto-switching
+        assertEquals(
+            false,
+            NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = false,
+                shareMode = shareModeNearby,
+                sourceUrl = "http://192.168.1.25:8765",
+                wdSsid = "DIRECT-AB-AeroDrop",
+                wdPass = "Secret1234",
+                totalBytes = 100L * 1024L * 1024L,
+                fileCount = 2,
+                hasWifiDirectPermission = true
+            )
+        )
+    }
+
+    @Test
+    fun isDirectHotspotUrl_identifiesWifiDirectGroupOwnerAddress() {
+        assertTrue(NetworkUtils.isDirectHotspotUrl("http://192.168.49.1:8765"))
+        assertTrue(NetworkUtils.isDirectHotspotUrl("http://192.168.49.1:8765/?code=123456"))
+        assertEquals(false, NetworkUtils.isDirectHotspotUrl("http://192.168.1.10:8765"))
+        assertEquals(false, NetworkUtils.isDirectHotspotUrl(null))
+    }
 }

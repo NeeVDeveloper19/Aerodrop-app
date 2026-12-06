@@ -81,6 +81,7 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 ?.takeIf { it.isNotBlank() }
                 ?: NetworkUtils.getDefaultDeviceName(),
             relayServerUrl = prefs.getString(KEY_RELAY_URL, "").orEmpty(),
+            autoHotspotBoost = prefs.getBoolean(KEY_AUTO_HOTSPOT_BOOST, true),
             history = loadHistoryFromPrefs(),
             nfcAvailability = NfcShareManager.checkAvailability(appContext)
         )
@@ -163,24 +164,35 @@ class AeroDropTransferEngine private constructor(context: Context) {
     private val localServer: LocalPortalServer = LocalPortalServer(
         context = appContext,
         deviceNameProvider = { _uiState.value.deviceName },
-        onReceiverAccepted = { code, platform ->
+        onReceiverAccepted = { code, platform, viaDirectHotspot ->
             if (outgoingStartedAtMs == 0L) outgoingStartedAtMs = System.currentTimeMillis()
             val current = _uiState.value.activeSession
             if (current != null && current.isSender && current.code6Digit == code) {
+                val resolvedTransport = if (viaDirectHotspot) {
+                    RelayTransportMode.WIFI_DIRECT_HOTSPOT
+                } else {
+                    RelayTransportMode.LOCAL_WIFI_PORTAL
+                }
+                val statusMsg = if (viaDirectHotspot) {
+                    "Streaming via 5GHz Direct Hotspot (${platform.label})..."
+                } else {
+                    "Streaming live to ${platform.label}..."
+                }
                 _uiState.update {
                     it.copy(
                         activeSession = current.copy(
+                            transportMode = resolvedTransport,
                             state = TransferState.STREAMING,
                             peerPlatform = platform,
                             peerName = platform.label,
-                            statusMessage = "Streaming live to ${platform.label}..."
+                            statusMessage = statusMsg
                         )
                     )
                 }
                 TransferForegroundService.updateProgress(
                     appContext,
                     "Streaming to ${platform.label}",
-                    "0% • Preparing live stream...",
+                    if (viaDirectHotspot) "0% • 5GHz Direct Hotspot active..." else "0% • Preparing live stream...",
                     0,
                     indeterminate = true
                 )
@@ -480,6 +492,8 @@ class AeroDropTransferEngine private constructor(context: Context) {
         }
         engineScope.launch {
             wifiDirectManager.activeGroup.collect { group ->
+                localServer.updateWifiDirectCredentials(group?.ssid, group?.passphrase)
+                nsdManager.updateWifiDirectCredentials(group?.ssid, group?.passphrase)
                 _uiState.update {
                     it.copy(
                         isWifiDirectGroupActive = group != null,
@@ -510,10 +524,11 @@ class AeroDropTransferEngine private constructor(context: Context) {
             val existing = byKey[key]
             if (existing == null) {
                 byKey[key] = p
-            } else if (existing.wifiDirectSsid == null && p.wifiDirectSsid != null) {
+            } else {
                 byKey[key] = existing.copy(
-                    wifiDirectSsid = p.wifiDirectSsid,
-                    wifiDirectPass = p.wifiDirectPass
+                    wifiDirectSsid = existing.wifiDirectSsid ?: p.wifiDirectSsid,
+                    wifiDirectPass = existing.wifiDirectPass ?: p.wifiDirectPass,
+                    deviceAddress = existing.deviceAddress ?: p.deviceAddress
                 )
             }
         }
@@ -627,6 +642,34 @@ class AeroDropTransferEngine private constructor(context: Context) {
         }
     }
 
+    fun toggleAutoHotspotBoost(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_HOTSPOT_BOOST, enabled).apply()
+        _uiState.update {
+            it.copy(
+                autoHotspotBoost = enabled,
+                snackbarMessage = if (enabled) {
+                    "Auto 5GHz Direct Hotspot enabled • Bypasses Wi-Fi router automatically"
+                } else {
+                    "Auto 5GHz Direct Hotspot paused • Transfers will use Wi-Fi LAN"
+                }
+            )
+        }
+        val active = _uiState.value.activeSession
+        if (enabled && active != null && active.isSender &&
+            active.shareMode == ShareMode.NEARBY &&
+            active.state == TransferState.WAITING_FOR_RECEIVER &&
+            wifiDirectManager.activeGroup.value == null &&
+            wifiDirectManager.hasWifiDirectPermission()
+        ) {
+            engineScope.launch {
+                val created = wifiDirectManager.ensureGroupCreated(timeoutMs = 5000L)
+                if (created != null) {
+                    refreshShareLinksWithWifiDirect()
+                }
+            }
+        }
+    }
+
     fun enableRouterFreeWifiDirectBoost() {
         engineScope.launch {
             if (!wifiDirectManager.hasWifiDirectPermission()) {
@@ -656,6 +699,7 @@ class AeroDropTransferEngine private constructor(context: Context) {
 
     private fun refreshShareLinksWithWifiDirect() {
         val group = wifiDirectManager.activeGroup.value ?: return
+        localServer.updateWifiDirectCredentials(group.ssid, group.passphrase)
         val session = _uiState.value.activeSession ?: return
         if (!session.isSender) return
         val effectiveRelay = resolveEffectiveRelayUrl()
@@ -685,6 +729,13 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 )
             )
         }
+        nsdManager.registerService(
+            _uiState.value.deviceName,
+            _uiState.value.portalPort,
+            session.code6Digit,
+            group.ssid,
+            group.passphrase
+        )
         syncHcePayloadWithActiveSession()
         bleManager.start(
             deviceName = _uiState.value.deviceName,
@@ -692,6 +743,9 @@ class AeroDropTransferEngine private constructor(context: Context) {
             activeCode = session.code6Digit,
             hasWifiDirect = true
         )
+        if (effectiveRelay.isNotBlank()) {
+            relayClient.updateDirectUrls(session.code6Digit, directUrls, group.ssid, group.passphrase)
+        }
     }
 
     private fun syncHcePayloadWithActiveSession() {
@@ -723,13 +777,15 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 )
             }
             val activeCode = _uiState.value.activeSession?.takeIf { it.isSender }?.code6Digit
-            nsdManager.start(_uiState.value.deviceName, port, activeCode)
+            val wdGroup = wifiDirectManager.activeGroup.value
+            localServer.updateWifiDirectCredentials(wdGroup?.ssid, wdGroup?.passphrase)
+            nsdManager.start(_uiState.value.deviceName, port, activeCode, wdGroup?.ssid, wdGroup?.passphrase)
             wifiDirectManager.start(_uiState.value.deviceName, port, activeCode)
             bleManager.start(
                 deviceName = _uiState.value.deviceName,
                 port = port,
                 activeCode = activeCode,
-                hasWifiDirect = wifiDirectManager.activeGroup.value != null
+                hasWifiDirect = wdGroup != null
             )
             val candidates = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
             relayClient.prewarmRelays(candidates) { best ->
@@ -763,13 +819,15 @@ class AeroDropTransferEngine private constructor(context: Context) {
             }
             val active = _uiState.value.activeSession
             val activeCode = active?.takeIf { it.isSender }?.code6Digit
-            nsdManager.start(_uiState.value.deviceName, _uiState.value.portalPort, activeCode)
+            val wdGroup = wifiDirectManager.activeGroup.value
+            localServer.updateWifiDirectCredentials(wdGroup?.ssid, wdGroup?.passphrase)
+            nsdManager.start(_uiState.value.deviceName, _uiState.value.portalPort, activeCode, wdGroup?.ssid, wdGroup?.passphrase)
             wifiDirectManager.start(_uiState.value.deviceName, _uiState.value.portalPort, activeCode)
             bleManager.start(
                 deviceName = _uiState.value.deviceName,
                 port = _uiState.value.portalPort,
                 activeCode = activeCode,
-                hasWifiDirect = wifiDirectManager.activeGroup.value != null
+                hasWifiDirect = wdGroup != null
             )
             val candidates = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
             relayClient.prewarmRelays(candidates) { best ->
@@ -816,7 +874,7 @@ class AeroDropTransferEngine private constructor(context: Context) {
                     syncHcePayloadWithActiveSession()
                 }
                 if (directUrls.isNotEmpty()) {
-                    relayClient.updateDirectUrls(active.code6Digit, directUrls)
+                    relayClient.updateDirectUrls(active.code6Digit, directUrls, wdGroup?.ssid, wdGroup?.passphrase)
                 }
                 relayClient.reconnectSenderOnNetworkSwitch()
             } else if (forceReconnect && wifi) {
@@ -1154,8 +1212,8 @@ class AeroDropTransferEngine private constructor(context: Context) {
             RemoteFileDescriptor(idx, f.name, f.sizeBytes, f.mimeType)
         }
 
-        localServer.setOfferedFiles(code, files)
-        nsdManager.registerService(_uiState.value.deviceName, port, code)
+        localServer.setOfferedFiles(code, files, wdGroup?.ssid, wdGroup?.passphrase)
+        nsdManager.registerService(_uiState.value.deviceName, port, code, wdGroup?.ssid, wdGroup?.passphrase)
         wifiDirectManager.start(_uiState.value.deviceName, port, code)
         bleManager.start(_uiState.value.deviceName, port, code, wdGroup != null)
 
@@ -1170,12 +1228,15 @@ class AeroDropTransferEngine private constructor(context: Context) {
 
         val hasRelay = effectiveRelayUrl.isNotBlank()
         val initialTransport = when {
+            !isAnywhere && wdGroup != null && cachedIp.isNullOrBlank() -> RelayTransportMode.WIFI_DIRECT_HOTSPOT
             !isAnywhere -> RelayTransportMode.LOCAL_WIFI_PORTAL
             hasRelay -> RelayTransportMode.CLOUD_P2P_RELAY
             localUrl.isNotBlank() -> RelayTransportMode.LOCAL_WIFI_PORTAL
             else -> RelayTransportMode.ON_DEVICE_LOOPBACK
         }
         val initialStatus = when {
+            !isAnywhere && _uiState.value.autoHotspotBoost ->
+                "5GHz Direct Hotspot + Wi-Fi ready • Share key $code, QR, or tap NFC"
             !isAnywhere -> "Ready on Wi-Fi / 5GHz Direct • Share key $code, QR, or tap NFC"
             hasRelay -> "Live stream ready • Share key $code, link, or tap NFC anywhere"
             localUrl.isNotBlank() -> "Direct link & key $code ready • Checking router P2P..."
@@ -1201,10 +1262,13 @@ class AeroDropTransferEngine private constructor(context: Context) {
         }
         syncHcePayloadWithActiveSession()
 
-        // Auto-create router-free Wi-Fi Direct 5GHz Group in Nearby mode if no Wi-Fi router is connected!
-        if (!isAnywhere && cachedIp.isNullOrBlank() && wifiDirectManager.hasWifiDirectPermission() && wdGroup == null) {
+        // Always pre-warm a 5GHz Direct Hotspot in Nearby mode when Auto-Hotspot is ON
+        // (even if already connected to a shared Wi-Fi router) so transfers bypass the router!
+        if (!isAnywhere && (_uiState.value.autoHotspotBoost || cachedIp.isNullOrBlank()) &&
+            wifiDirectManager.hasWifiDirectPermission() && wdGroup == null
+        ) {
             engineScope.launch {
-                val created = wifiDirectManager.ensureGroupCreated(timeoutMs = 4500L)
+                val created = wifiDirectManager.ensureGroupCreated(timeoutMs = 5000L)
                 if (created != null) {
                     refreshShareLinksWithWifiDirect()
                 }
@@ -1285,7 +1349,7 @@ class AeroDropTransferEngine private constructor(context: Context) {
             }
             syncHcePayloadWithActiveSession()
             if (hasRelay && updatedDirectUrls.isNotEmpty()) {
-                relayClient.updateDirectUrls(code, updatedDirectUrls)
+                relayClient.updateDirectUrls(code, updatedDirectUrls, activeWd?.ssid, activeWd?.passphrase)
             }
         }
 
@@ -1297,6 +1361,8 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 senderName = _uiState.value.deviceName,
                 files = files,
                 directUrls = initialDirectUrls,
+                wdSsid = wdGroup?.ssid,
+                wdPass = wdGroup?.passphrase,
                 enablePreStage = isAnywhere,
                 onPreStageProgress = { uploaded, target ->
                     if (isAnywhere) {
@@ -1589,7 +1655,16 @@ class AeroDropTransferEngine private constructor(context: Context) {
 
             val fastDirect = directFromLink ?: directFromPeer
             if (fastDirect != null) {
-                deliverOffer(fastDirect, RelayTransportMode.LOCAL_WIFI_PORTAL)
+                val enriched = fastDirect.copy(
+                    wifiDirectSsid = fastDirect.wifiDirectSsid ?: parsed.wifiDirectSsid,
+                    wifiDirectPass = fastDirect.wifiDirectPass ?: parsed.wifiDirectPass
+                )
+                val initialTransport = if (NetworkUtils.isDirectHotspotUrl(enriched.sourceUrl)) {
+                    RelayTransportMode.WIFI_DIRECT_HOTSPOT
+                } else {
+                    RelayTransportMode.LOCAL_WIFI_PORTAL
+                }
+                deliverOffer(enriched, initialTransport)
                 return@launch
             }
 
@@ -1604,7 +1679,13 @@ class AeroDropTransferEngine private constructor(context: Context) {
                     )?.takeIf { it.code == code }
                     if (wdOffer != null) {
                         relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
-                        deliverOffer(wdOffer, RelayTransportMode.LOCAL_WIFI_PORTAL)
+                        deliverOffer(
+                            wdOffer.copy(
+                                wifiDirectSsid = wdOffer.wifiDirectSsid ?: parsed.wifiDirectSsid,
+                                wifiDirectPass = wdOffer.wifiDirectPass ?: parsed.wifiDirectPass
+                            ),
+                            RelayTransportMode.WIFI_DIRECT_HOTSPOT
+                        )
                         return@launch
                     }
                 }
@@ -1614,13 +1695,25 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 val (offer, transport) = relayResult.getOrThrow()
                 val upgradedOffer = if (offer.directUrls.isNotEmpty()) {
                     probeFirstReachableDirectOffer(offer.directUrls, code, timeoutMs = 650L)
-                        ?.copy(mode = ShareMode.ANYWHERE, directUrls = offer.directUrls)
+                        ?.let { match ->
+                            match.copy(
+                                mode = ShareMode.ANYWHERE,
+                                directUrls = offer.directUrls,
+                                wifiDirectSsid = match.wifiDirectSsid ?: offer.wifiDirectSsid,
+                                wifiDirectPass = match.wifiDirectPass ?: offer.wifiDirectPass
+                            )
+                        }
                 } else {
                     null
                 }
                 if (upgradedOffer != null) {
                     relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
-                    deliverOffer(upgradedOffer, RelayTransportMode.LOCAL_WIFI_PORTAL)
+                    val t = if (NetworkUtils.isDirectHotspotUrl(upgradedOffer.sourceUrl)) {
+                        RelayTransportMode.WIFI_DIRECT_HOTSPOT
+                    } else {
+                        RelayTransportMode.LOCAL_WIFI_PORTAL
+                    }
+                    deliverOffer(upgradedOffer, t)
                 } else {
                     deliverOffer(offer, transport)
                 }
@@ -1666,7 +1759,12 @@ class AeroDropTransferEngine private constructor(context: Context) {
                     mode = ShareMode.NEARBY
                 )?.takeIf { it.code == expectedCode }
                 if (offer != null) {
-                    winner.complete(offer)
+                    winner.complete(
+                        offer.copy(
+                            wifiDirectSsid = offer.wifiDirectSsid ?: peer.wifiDirectSsid,
+                            wifiDirectPass = offer.wifiDirectPass ?: peer.wifiDirectPass
+                        )
+                    )
                 }
             }
         }
@@ -1786,12 +1884,23 @@ class AeroDropTransferEngine private constructor(context: Context) {
 
             val offer = localServer.fetchOfferFromPeer(resolvedHost, peer.port)
             if (offer != null) {
-                TransferNotificationManager.showIncomingOfferNotification(appContext, offer)
+                val enriched = offer.copy(
+                    wifiDirectSsid = offer.wifiDirectSsid ?: peer.wifiDirectSsid,
+                    wifiDirectPass = offer.wifiDirectPass ?: peer.wifiDirectPass
+                )
+                val initialTransport = if (peer.transport == NearbyTransport.WIFI_DIRECT ||
+                    NetworkUtils.isDirectHotspotUrl(enriched.sourceUrl)
+                ) {
+                    RelayTransportMode.WIFI_DIRECT_HOTSPOT
+                } else {
+                    RelayTransportMode.LOCAL_WIFI_PORTAL
+                }
+                TransferNotificationManager.showIncomingOfferNotification(appContext, enriched)
                 _uiState.update {
                     it.copy(
                         isLookingUpCode = false,
-                        pendingIncomingOffer = offer,
-                        pendingOfferTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                        pendingIncomingOffer = enriched,
+                        pendingOfferTransport = initialTransport
                     )
                 }
             } else {
@@ -1803,6 +1912,121 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 }
             }
         }
+    }
+
+    private suspend fun tryUpgradeOfferToDirectHotspot(
+        offer: IncomingTransferOffer
+    ): Pair<IncomingTransferOffer, Boolean> {
+        if (!_uiState.value.autoHotspotBoost || !wifiDirectManager.hasWifiDirectPermission()) {
+            return offer to false
+        }
+        if (NetworkUtils.isDirectHotspotUrl(offer.sourceUrl)) {
+            return offer to true
+        }
+
+        // Resolve hotspot credentials from offer, nearby radar cache, or fresh /api/info re-probe
+        var ssid = offer.wifiDirectSsid
+        var pass = offer.wifiDirectPass
+        if (ssid.isNullOrBlank() || pass.isNullOrBlank()) {
+            val matchingPeer = _uiState.value.nearbyPeers.firstOrNull { p ->
+                (p.activeCode != null && p.activeCode == offer.code) ||
+                    p.name.equals(offer.senderName, ignoreCase = true)
+            }
+            if (matchingPeer != null) {
+                ssid = ssid ?: matchingPeer.wifiDirectSsid
+                pass = pass ?: matchingPeer.wifiDirectPass
+            }
+        }
+        if ((ssid.isNullOrBlank() || pass.isNullOrBlank()) &&
+            !offer.sourceUrl.isNullOrBlank() &&
+            (offer.files.size > 1 || offer.totalBytes >= NetworkUtils.AUTO_HOTSPOT_MIN_SINGLE_FILE_BYTES)
+        ) {
+            val refreshed = localServer.fetchOfferFromBaseUrl(
+                baseUrl = offer.sourceUrl,
+                timeoutMs = 500L,
+                mode = offer.mode
+            )?.takeIf { it.code == offer.code }
+            ssid = ssid ?: refreshed?.wifiDirectSsid
+            pass = pass ?: refreshed?.wifiDirectPass
+        }
+
+        if (!NetworkUtils.shouldAutoSwitchToDirectHotspot(
+                autoHotspotBoost = _uiState.value.autoHotspotBoost,
+                shareMode = offer.mode,
+                sourceUrl = offer.sourceUrl,
+                wdSsid = ssid,
+                wdPass = pass,
+                totalBytes = offer.totalBytes,
+                fileCount = offer.files.size,
+                hasWifiDirectPermission = wifiDirectManager.hasWifiDirectPermission()
+            )
+        ) {
+            return offer to false
+        }
+
+        _uiState.update { s ->
+            s.copy(
+                activeSession = s.activeSession?.copy(
+                    statusMessage = "Connecting 5GHz Direct Hotspot (bypassing Wi-Fi router)..."
+                )
+            )
+        }
+        TransferForegroundService.updateProgress(
+            appContext,
+            "Connecting 5GHz Direct Hotspot",
+            "Bypassing Wi-Fi router for max speed...",
+            0,
+            indeterminate = true
+        )
+
+        val goIp = wifiDirectManager.connectWithCredentials(
+            ssid = ssid!!,
+            passphrase = pass!!,
+            timeoutMs = 5500L
+        )
+        if (!goIp.isNullOrBlank()) {
+            val port = runCatching {
+                offer.sourceUrl?.let { java.net.URI(it).port }?.takeIf { it > 0 }
+            }.getOrNull() ?: LocalPortalServer.DEFAULT_PORT
+            val wdBaseUrl = "http://$goIp:$port"
+            var verified = localServer.fetchOfferFromBaseUrl(
+                baseUrl = wdBaseUrl,
+                timeoutMs = 1500L,
+                mode = offer.mode
+            )?.takeIf { it.code == offer.code }
+            if (verified == null) {
+                delay(280L)
+                verified = localServer.fetchOfferFromBaseUrl(
+                    baseUrl = wdBaseUrl,
+                    timeoutMs = 1500L,
+                    mode = offer.mode
+                )?.takeIf { it.code == offer.code }
+            }
+            if (verified != null) {
+                _uiState.update { s ->
+                    s.copy(
+                        activeSession = s.activeSession?.copy(
+                            transportMode = RelayTransportMode.WIFI_DIRECT_HOTSPOT,
+                            statusMessage = "5GHz Direct Hotspot connected • Router bypassed!"
+                        )
+                    )
+                }
+                return offer.copy(
+                    sourceUrl = wdBaseUrl,
+                    wifiDirectSsid = ssid,
+                    wifiDirectPass = pass
+                ) to true
+            }
+        }
+
+        _uiState.update { s ->
+            s.copy(
+                activeSession = s.activeSession?.copy(
+                    statusMessage = "Streaming via Wi-Fi LAN..."
+                )
+            )
+        }
+        return offer to false
     }
 
     fun acceptPendingOffer() {
@@ -1855,8 +2079,15 @@ class AeroDropTransferEngine private constructor(context: Context) {
         }
 
         activeReceiveJob = engineScope.launch {
-            var currentOffer = offer
-            var currentTransport = transport
+            var lanFallbackOffer = if (offer.sourceUrl != null && !NetworkUtils.isDirectHotspotUrl(offer.sourceUrl)) {
+                offer
+            } else {
+                null
+            }
+            val (initialOffer, upgradedToHotspot) = tryUpgradeOfferToDirectHotspot(offer)
+            var currentOffer = initialOffer
+            var currentTransport = if (upgradedToHotspot) RelayTransportMode.WIFI_DIRECT_HOTSPOT else transport
+            var triedLanFallback = false
             val savedByIndex = linkedMapOf<Int, Uri>()
             var relayFailoverAttempts = 0
             var relayReconnectAttempts = 0
@@ -1909,13 +2140,21 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 val upgrade = pendingDirectUpgradeOffer
                 if (upgrade != null) {
                     pendingDirectUpgradeOffer = null
-                    currentOffer = upgrade
-                    currentTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                    if (upgrade.sourceUrl != null && !NetworkUtils.isDirectHotspotUrl(upgrade.sourceUrl)) {
+                        lanFallbackOffer = upgrade
+                    }
+                    val (upgradedOffer, isWd) = tryUpgradeOfferToDirectHotspot(upgrade)
+                    currentOffer = upgradedOffer
+                    currentTransport = if (isWd) RelayTransportMode.WIFI_DIRECT_HOTSPOT else RelayTransportMode.LOCAL_WIFI_PORTAL
                     _uiState.update { s ->
                         s.copy(
                             activeSession = s.activeSession?.copy(
-                                transportMode = RelayTransportMode.LOCAL_WIFI_PORTAL,
-                                statusMessage = "Same Wi-Fi detected • Switched to Direct P2P!"
+                                transportMode = currentTransport,
+                                statusMessage = if (isWd) {
+                                    "Same Wi-Fi detected • Upgraded to 5GHz Direct Hotspot!"
+                                } else {
+                                    "Same Wi-Fi detected • Switched to Direct P2P!"
+                                }
                             )
                         )
                     }
@@ -1934,6 +2173,24 @@ class AeroDropTransferEngine private constructor(context: Context) {
                 if (explicitCancel) {
                     finalResult = Result.failure(err)
                     break
+                }
+
+                if (NetworkUtils.isDirectHotspotUrl(currentOffer.sourceUrl) &&
+                    lanFallbackOffer != null &&
+                    !triedLanFallback
+                ) {
+                    triedLanFallback = true
+                    currentOffer = lanFallbackOffer
+                    currentTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                    _uiState.update { s ->
+                        s.copy(
+                            activeSession = s.activeSession?.copy(
+                                transportMode = RelayTransportMode.LOCAL_WIFI_PORTAL,
+                                statusMessage = "Direct Hotspot lost • Continuing via Wi-Fi LAN..."
+                            )
+                        )
+                    }
+                    continue
                 }
 
                 if (currentOffer.sourceUrl != null && relayFailoverAttempts < 1) {
@@ -2292,6 +2549,7 @@ class AeroDropTransferEngine private constructor(context: Context) {
         private const val KEY_THEME = "theme_mode"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_RELAY_URL = "relay_url"
+        private const val KEY_AUTO_HOTSPOT_BOOST = "auto_hotspot_boost"
         private const val KEY_HISTORY_JSON = "transfer_history_json"
         private const val MAX_HISTORY_ITEMS = 50
 
