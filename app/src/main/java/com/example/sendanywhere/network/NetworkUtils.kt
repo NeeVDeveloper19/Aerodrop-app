@@ -28,7 +28,7 @@ object NetworkUtils {
      * When set before building a release APK, every user gets global 4G/5G Anywhere transfers
      * out-of-the-box without manually configuring anything in Settings.
      */
-    const val DEFAULT_PUBLIC_RELAY_URL = ""
+    const val DEFAULT_PUBLIC_RELAY_URL = "wss://aerodrop-relay.onrender.com"
 
     fun resolveEffectiveRelayUrl(userConfiguredUrl: String): String {
         val custom = normalizeRelayWsUrl(userConfiguredUrl)
