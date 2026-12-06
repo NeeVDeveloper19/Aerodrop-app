@@ -1,0 +1,251 @@
+package com.example.sendanywhere.network
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import com.example.sendanywhere.model.DevicePlatform
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.NetworkInterface
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import kotlin.random.Random
+
+data class ParsedShareInput(
+    val code: String?,
+    val relayWsUrl: String? = null,
+    val directHttpUrl: String? = null,
+    val directUrls: List<String> = emptyList()
+)
+
+object NetworkUtils {
+
+    /**
+     * Optional built-in global zero-storage relay URL (deployed from `relay-server/`).
+     * When set before building a release APK, every user gets global 4G/5G Anywhere transfers
+     * out-of-the-box without manually configuring anything in Settings.
+     */
+    const val DEFAULT_PUBLIC_RELAY_URL = ""
+
+    fun resolveEffectiveRelayUrl(userConfiguredUrl: String): String {
+        val custom = normalizeRelayWsUrl(userConfiguredUrl)
+        if (custom.isNotBlank()) return custom
+        return normalizeRelayWsUrl(DEFAULT_PUBLIC_RELAY_URL)
+    }
+
+    fun generate6DigitCode(): String {
+        return Random.nextInt(100000, 1000000).toString()
+    }
+
+    fun getDefaultDeviceName(): String {
+        val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+        val model = Build.MODEL?.trim().orEmpty()
+        return when {
+            model.isEmpty() -> "Android Device"
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isNotEmpty() -> "$manufacturer $model"
+            else -> model
+        }
+    }
+
+    fun getLocalIpAddress(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, String>>()
+
+            for (ni in interfaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val name = ni.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("pdp") || name.startsWith("tun") ||
+                    name.startsWith("ppp") || name.startsWith("dummy")
+                ) {
+                    continue
+                }
+                val priority = when {
+                    name.startsWith("wlan") -> 1
+                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 2
+                    name.startsWith("eth") -> 3
+                    else -> 4
+                }
+                for (addr in ni.inetAddresses) {
+                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                        val host = addr.hostAddress ?: continue
+                        if (!host.startsWith("127.")) {
+                            candidates.add(priority to host)
+                        }
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getGlobalIpv6Address(): String? {
+        return try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (ni in interfaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val name = ni.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("dummy")) continue
+                val priority = when {
+                    name.startsWith("wlan") -> 1
+                    name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") -> 2
+                    else -> 3
+                }
+                for (addr in ni.inetAddresses) {
+                    if (addr is Inet6Address &&
+                        !addr.isLoopbackAddress &&
+                        !addr.isLinkLocalAddress &&
+                        !addr.isSiteLocalAddress &&
+                        !addr.isMulticastAddress
+                    ) {
+                        val raw = addr.hostAddress?.substringBefore('%') ?: continue
+                        val lower = raw.lowercase()
+                        if (!lower.startsWith("fc") && !lower.startsWith("fd") && !lower.startsWith("fe80")) {
+                            candidates.add(priority to raw)
+                        }
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun buildSmartShareLink(
+        code: String,
+        relayWebUrl: String?,
+        directUrls: List<String>
+    ): String {
+        if (!relayWebUrl.isNullOrBlank()) return relayWebUrl
+        val cleanDirects = directUrls.distinct().filter { it.isNotBlank() }
+        if (cleanDirects.size == 1 && !cleanDirects.first().contains("[")) {
+            return "${cleanDirects.first()}/?code=$code"
+        }
+        if (cleanDirects.isNotEmpty()) {
+            val encoded = URLEncoder.encode(cleanDirects.joinToString(","), StandardCharsets.UTF_8.name())
+            return "aerodrop://code/$code?direct=$encoded"
+        }
+        return "aerodrop://code/$code"
+    }
+
+    fun isWifiConnected(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    fun isLanOrHotspotAvailable(context: Context, localIp: String? = getLocalIpAddress()): Boolean {
+        return isWifiConnected(context) || !localIp.isNullOrBlank()
+    }
+
+    fun detectPlatformFromUserAgent(userAgent: String?): DevicePlatform {
+        val ua = userAgent?.lowercase().orEmpty()
+        return when {
+            "iphone" in ua || "ipad" in ua || "ipod" in ua -> DevicePlatform.APPLE_IOS
+            "macintosh" in ua || "mac os x" in ua -> DevicePlatform.APPLE_MAC
+            "android" in ua -> DevicePlatform.ANDROID
+            ua.isNotBlank() -> DevicePlatform.WEB_BROWSER
+            else -> DevicePlatform.UNKNOWN
+        }
+    }
+
+    fun normalizeRelayWsUrl(raw: String): String {
+        val trimmed = raw.trim().trimEnd('/')
+        if (trimmed.isBlank()) return ""
+        return when {
+            trimmed.startsWith("wss://", ignoreCase = true) -> "wss://" + trimmed.substring(6)
+            trimmed.startsWith("ws://", ignoreCase = true) -> "ws://" + trimmed.substring(5)
+            trimmed.startsWith("https://", ignoreCase = true) -> "wss://" + trimmed.substring(8)
+            trimmed.startsWith("http://", ignoreCase = true) -> "ws://" + trimmed.substring(7)
+            else -> "wss://$trimmed"
+        }
+    }
+
+    fun relayWsToWebUrl(relayWsUrl: String, code: String): String? {
+        val clean = normalizeRelayWsUrl(relayWsUrl)
+        if (clean.isBlank()) return null
+        val httpBase = when {
+            clean.startsWith("wss://") -> "https://" + clean.removePrefix("wss://")
+            clean.startsWith("ws://") -> "http://" + clean.removePrefix("ws://")
+            else -> return null
+        }
+        return "$httpBase/?code=$code"
+    }
+
+    fun parseShareInput(raw: String): ParsedShareInput {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ParsedShareInput(null)
+
+        val codeFromParam = Regex("code=(\\d{6})").find(trimmed)?.groupValues?.getOrNull(1)
+        val codeFromPath = Regex("aerodrop://code/(\\d{6})").find(trimmed)?.groupValues?.getOrNull(1)
+        val digitsOnly = trimmed.filter { it.isDigit() }
+        val fallbackCode = if (digitsOnly.length == 6) digitsOnly else null
+        val code = codeFromParam ?: codeFromPath ?: fallbackCode
+
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://") ||
+            trimmed.startsWith("ws://") || trimmed.startsWith("wss://") ||
+            trimmed.startsWith("aerodrop://")
+        ) {
+            return runCatching {
+                val uri = URI(trimmed)
+                val queryParams = uri.rawQuery
+                    ?.split('&')
+                    ?.mapNotNull { part ->
+                        val eq = part.indexOf('=')
+                        if (eq > 0) {
+                            part.substring(0, eq) to URLDecoder.decode(part.substring(eq + 1), StandardCharsets.UTF_8.name())
+                        } else null
+                    }
+                    ?.toMap()
+                    .orEmpty()
+
+                val directList = queryParams["direct"]
+                    ?.split(',')
+                    ?.map { it.trim().trimEnd('/') }
+                    ?.filter { it.startsWith("http://") || it.startsWith("https://") }
+                    .orEmpty()
+
+                val relayParam = queryParams["relay"]?.takeIf { it.isNotBlank() }
+                if (relayParam != null || directList.isNotEmpty()) {
+                    return ParsedShareInput(
+                        code = code,
+                        relayWsUrl = relayParam?.let { normalizeRelayWsUrl(it) },
+                        directHttpUrl = directList.firstOrNull(),
+                        directUrls = directList
+                    )
+                }
+
+                val host = uri.host.orEmpty()
+                val port = uri.port
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                val isPrivateIp = host.startsWith("192.168.") ||
+                    host.startsWith("10.") ||
+                    Regex("^172\\.(1[6-9]|2\\d|3[0-1])\\.").containsMatchIn(host)
+
+                if (scheme == "http" && (isPrivateIp || port in 8765..8767)) {
+                    val base = if (port > 0) "http://$host:$port" else "http://$host"
+                    ParsedShareInput(code = code, directHttpUrl = base, directUrls = listOf(base))
+                } else if (scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss") {
+                    val wsScheme = if (scheme == "https" || scheme == "wss") "wss" else "ws"
+                    val authority = if (port > 0) "$host:$port" else host
+                    ParsedShareInput(code = code, relayWsUrl = "$wsScheme://$authority")
+                } else {
+                    ParsedShareInput(code = code)
+                }
+            }.getOrDefault(ParsedShareInput(code = code))
+        }
+
+        return ParsedShareInput(code = code)
+    }
+}

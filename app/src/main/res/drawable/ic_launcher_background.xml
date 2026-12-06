@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="12"
+                android:startY="8"
+                android:endX="98"
+                android:endY="102"
+                android:type="linear">
+                <item android:color="#FF071128" android:offset="0.0" />
+                <item android:color="#FF091B3E" android:offset="0.52" />
+                <item android:color="#FF040712" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M54,54m-54,0a54,54 0,1 1,108 0a54,54 0,1 1,-108 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="26"
+                android:centerY="24"
+                android:gradientRadius="64"
+                android:type="radial">
+                <item android:color="#CC0A84FF" android:offset="0.0" />
+                <item android:color="#4D38BDF8" android:offset="0.55" />
+                <item android:color="#000A84FF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M54,54m-54,0a54,54 0,1 1,108 0a54,54 0,1 1,-108 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="84"
+                android:centerY="82"
+                android:gradientRadius="62"
+                android:type="radial">
+                <item android:color="#B35E5CE6" android:offset="0.0" />
+                <item android:color="#4030D158" android:offset="0.6" />
+                <item android:color="#005E5CE6" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

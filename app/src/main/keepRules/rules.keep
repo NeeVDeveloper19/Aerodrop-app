@@ -1,0 +1,22 @@
+# SendAnywhere Release R8 Keep Rules
+
+-keep class com.example.sendanywhere.service.TransferForegroundService { *; }
+-keep class com.example.sendanywhere.viewmodel.TransferViewModel {
+    public <init>(android.app.Application);
+}
+-keep class com.example.sendanywhere.model.** { *; }
+
+# OkHttp / Okio
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-keepnames class okhttp3.internal.publicsuffix.PublicSuffixDatabase
+
+# ZXing QR
+-keep class com.google.zxing.qrcode.QRCodeWriter { *; }
+-keep class com.google.zxing.EncodeHintType { *; }
+-keep class com.google.zxing.BarcodeFormat { *; }
+-dontwarn com.google.zxing.**

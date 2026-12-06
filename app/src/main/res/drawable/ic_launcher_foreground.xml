@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Translucent outer liquid glass capsule ring -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:strokeWidth="1.6"
+        android:pathData="M54,23A31,31 0 1,1 53.99,23Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="28"
+                android:startY="24"
+                android:endX="80"
+                android:endY="84"
+                android:type="linear">
+                <item android:color="#E6FFFFFF" android:offset="0.0" />
+                <item android:color="#665AC8FA" android:offset="0.5" />
+                <item android:color="#B3FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner specular glass arc -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#80FFFFFF"
+        android:strokeWidth="1.0"
+        android:strokeLineCap="round"
+        android:pathData="M33,40 A24,24 0 0,1 66,33" />
+
+    <!-- AeroDrop luminous crystal paper-beam mark -->
+    <path android:pathData="M73.5,33.2c1.4,1.1 1.7,3.1 0.8,4.7L55.2,74.8c-0.9,1.7 -3.2,2 -4.6,0.7l-7.8,-7.8l-7.2,3.9c-1.7,0.9 -3.7,-0.5 -3.2,-2.4l2.7,-11.0L67.6,37.8L41.6,53.9L31.4,48.3c-1.9,-1.0 -1.7,-3.8 0.3,-4.5L70.2,31.9C71.4,31.5 72.6,32.2 73.5,33.2z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="31"
+                android:startY="32"
+                android:endX="74"
+                android:endY="76"
+                android:type="linear">
+                <item android:color="#FFFFFFFF" android:offset="0.0" />
+                <item android:color="#FFE0F7FF" android:offset="0.55" />
+                <item android:color="#FF7DD3FC" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Energy stream fold highlight -->
+    <path
+        android:fillColor="#4D0A84FF"
+        android:pathData="M67.6,37.8L42.8,67.7l-7.7,-9.5z" />
+</vector>

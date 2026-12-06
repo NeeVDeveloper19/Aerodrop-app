@@ -1,0 +1,317 @@
+const http = require("http");
+const { WebSocketServer } = require("ws");
+
+const PORT = process.env.PORT || 8080;
+
+/**
+ * In-memory zero-storage session registry:
+ * code -> { senderWs, receiverWs, offer }
+ * Zero file bytes are written to disk or persisted in cloud storage.
+ */
+const sessions = new Map();
+
+function safeSendJson(ws, payload) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function buildWebPortalHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>AeroDrop • Anywhere Zero-Wait Stream</title>
+<style>
+  :root {
+    --bg: #04060D;
+    --border: rgba(255,255,255,0.22);
+    --text: #F8FAFC;
+    --muted: #A8B5CC;
+    --blue: #0A84FF;
+    --cyan: #5AC8FA;
+    --emerald: #30D158;
+  }
+  * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text);
+    background:
+      radial-gradient(circle at 18% 12%, rgba(10,132,255,0.34), transparent 48%),
+      radial-gradient(circle at 82% 28%, rgba(90,200,250,0.24), transparent 46%),
+      radial-gradient(circle at 28% 82%, rgba(94,92,230,0.28), transparent 50%),
+      var(--bg);
+    padding: 22px 16px 44px; display: flex; justify-content: center;
+  }
+  .wrap { width: 100%; max-width: 520px; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .brand { font-weight: 800; font-size: 22px; letter-spacing: -0.4px; }
+  .pill { font-size: 12px; padding: 7px 14px; border-radius: 999px; background: rgba(255,255,255,0.10); border: 1px solid var(--border); color: var(--cyan); font-weight: 600; }
+  .card {
+    background: linear-gradient(160deg, rgba(255,255,255,0.11), rgba(16,24,48,0.55));
+    backdrop-filter: blur(28px); -webkit-backdrop-filter: blur(28px);
+    border: 1px solid var(--border); border-radius: 28px; padding: 22px; margin-bottom: 16px;
+  }
+  input {
+    width: 100%; padding: 14px 16px; border-radius: 16px; border: 1px solid var(--border);
+    background: rgba(255,255,255,0.08); color: var(--text); font-size: 20px; letter-spacing: 6px;
+    text-align: center; font-weight: 700; outline: none; margin-bottom: 12px;
+  }
+  .btn {
+    width: 100%; border: none; border-radius: 999px; padding: 14px 18px; font-weight: 700; font-size: 15px; cursor: pointer;
+  }
+  .btn-blue { background: linear-gradient(135deg, var(--blue), #0066CC); color: #fff; }
+  .btn-green { background: linear-gradient(135deg, var(--emerald), #25B84B); color: #022C16; margin-top: 12px; }
+  .file-row { padding: 10px 12px; border-radius: 14px; background: rgba(255,255,255,0.07); margin-top: 8px; display: flex; justify-content: space-between; gap: 10px; }
+  .bar-bg { height: 9px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; margin-top: 12px; }
+  .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--blue), var(--cyan)); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div class="brand">AeroDrop</div>
+    <span class="pill">Anywhere Live Stream</span>
+  </div>
+  <div class="card">
+    <h2 style="margin:0 0 6px;">Receive Files From Anywhere</h2>
+    <p style="margin:0 0 14px;color:var(--muted);font-size:14px;">Zero cloud wait. Enter the 6-digit key to preview and stream straight to your iPhone, Mac, or PC.</p>
+    <input id="codeInput" maxlength="6" placeholder="000000" inputmode="numeric" />
+    <button class="btn btn-blue" onclick="joinOffer()">Find Stream</button>
+    <div id="offerBox" style="margin-top:14px;"></div>
+    <div id="progWrap" style="display:none;">
+      <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
+      <div id="progText" style="margin-top:8px;font-size:13px;color:var(--cyan);font-weight:600;"></div>
+    </div>
+  </div>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+if (params.get('code')) {
+  document.getElementById('codeInput').value = params.get('code');
+  setTimeout(joinOffer, 150);
+}
+function fmt(b){if(!b)return '0 B';const u=['B','KB','MB','GB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++;}return b.toFixed(i>=2?2:1)+' '+u[i];}
+let ws, currentOffer, chunks = [], currentFileName = 'aerodrop_file', received = 0, streamStartMs = 0, fileWritable = null;
+
+function joinOffer() {
+  const code = document.getElementById('codeInput').value.replace(/\\D/g,'').slice(0,6);
+  if (code.length !== 6) return alert('Enter a 6-digit key');
+  if (ws) ws.close();
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'JOIN', code }));
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'OFFER') {
+        currentOffer = msg;
+        let html = '<div style="font-weight:700;">From ' + msg.senderName + ' (' + fmt(msg.totalBytes) + ')</div>';
+        msg.files.forEach(f => { html += '<div class="file-row"><span>' + f.name + '</span><span style="color:var(--muted)">' + fmt(f.sizeBytes) + '</span></div>'; });
+        html += '<button class="btn btn-green" onclick="acceptStream()">Accept &amp; Download Now</button>';
+        document.getElementById('offerBox').innerHTML = html;
+      } else if (msg.type === 'FILE_START') {
+        chunks = []; currentFileName = msg.name || 'file';
+        if (window.showSaveFilePicker && msg.sizeBytes > 32 * 1024 * 1024) {
+          // Optional direct-to-disk streaming if user granted picker earlier
+        }
+      } else if (msg.type === 'FILE_END') {
+        if (fileWritable) {
+          await fileWritable.close();
+          fileWritable = null;
+        } else {
+          const blob = new Blob(chunks);
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = currentFileName;
+          document.body.appendChild(a); a.click(); a.remove();
+        }
+        chunks = [];
+      } else if (msg.type === 'TRANSFER_DONE') {
+        document.getElementById('progBar').style.width = '100%';
+        document.getElementById('progText').textContent = 'Download complete!';
+      } else if (msg.type === 'ERROR') {
+        document.getElementById('offerBox').innerHTML = '<p style="color:#FB7185">' + msg.message + '</p>';
+      }
+    } else {
+      if (fileWritable) {
+        await fileWritable.write(ev.data);
+      } else {
+        chunks.push(ev.data);
+      }
+      received += ev.data.byteLength;
+      if (currentOffer && currentOffer.totalBytes > 0) {
+        const pct = Math.min(100, Math.round((received / currentOffer.totalBytes) * 100));
+        const elapsed = Math.max(0.1, (Date.now() - streamStartMs) / 1000);
+        const speed = fmt(received / elapsed) + '/s';
+        document.getElementById('progBar').style.width = pct + '%';
+        document.getElementById('progText').textContent = 'Streaming live: ' + pct + '% (' + fmt(received) + ' • ' + speed + ')';
+      }
+    }
+  };
+}
+async function acceptStream() {
+  received = 0;
+  streamStartMs = Date.now();
+  fileWritable = null;
+  if (window.showSaveFilePicker && currentOffer && currentOffer.files && currentOffer.files.length === 1) {
+    try {
+      const handle = await window.showSaveFilePicker({ suggestedName: currentOffer.files[0].name || 'aerodrop_file' });
+      fileWritable = await handle.createWritable();
+    } catch (e) {
+      fileWritable = null;
+    }
+  }
+  document.getElementById('progWrap').style.display = 'block';
+  document.getElementById('progText').textContent = 'Starting live stream...';
+  ws.send(JSON.stringify({ type: 'ACCEPT', code: currentOffer.code, receiverPlatform: 'WEB_BROWSER' }));
+}
+</script>
+</body>
+</html>`;
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end(buildWebPortalHtml());
+});
+
+server.on("connection", (socket) => {
+  socket.setNoDelay(true);
+});
+
+const wss = new WebSocketServer({
+  server,
+  perMessageDeflate: false,
+  maxPayload: 16 * 1024 * 1024
+});
+
+const HIGH_WATER_BYTES = 8 * 1024 * 1024;
+
+wss.on("connection", (ws, req) => {
+  req?.socket?.setNoDelay?.(true);
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
+  let boundCode = null;
+  let role = null;
+  let isPausedForBackpressure = false;
+
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+      if (!boundCode) return;
+      const s = sessions.get(boundCode);
+      if (!s) return;
+      const target = role === "sender" ? s.receiverWs : s.senderWs;
+      if (target && target.readyState === 1) {
+        target.send(data, { binary: true });
+        if (target.bufferedAmount > HIGH_WATER_BYTES && !isPausedForBackpressure && ws._socket) {
+          isPausedForBackpressure = true;
+          ws._socket.pause();
+          const resumeWhenDrained = () => {
+            if (target.bufferedAmount <= HIGH_WATER_BYTES / 2 || target.readyState !== 1) {
+              isPausedForBackpressure = false;
+              ws._socket?.resume();
+            } else {
+              setTimeout(resumeWhenDrained, 15);
+            }
+          };
+          setTimeout(resumeWhenDrained, 15);
+        }
+      }
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(data.toString("utf8"));
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case "PING":
+        safeSendJson(ws, { type: "PONG" });
+        break;
+      case "OFFER": {
+        const code = String(msg.code || "").trim();
+        if (!code) return;
+        boundCode = code;
+        role = "sender";
+        const existing = sessions.get(code);
+        const receiverWs = existing && existing.senderWs === ws ? existing.receiverWs : null;
+        sessions.set(code, { senderWs: ws, receiverWs, offer: msg, createdAt: Date.now() });
+        break;
+      }
+      case "JOIN": {
+        const code = String(msg.code || "").trim();
+        const s = sessions.get(code);
+        if (!s || !s.senderWs || s.senderWs.readyState !== 1) {
+          safeSendJson(ws, { type: "ERROR", message: `No active sender for key ${code}.` });
+          return;
+        }
+        boundCode = code;
+        role = "receiver";
+        s.receiverWs = ws;
+        safeSendJson(ws, s.offer);
+        break;
+      }
+      case "ACCEPT":
+      case "DECLINE":
+      case "FILE_START":
+      case "FILE_END":
+      case "TRANSFER_DONE": {
+        const code = String(msg.code || boundCode || "").trim();
+        const s = sessions.get(code);
+        if (!s) return;
+        const target = role === "receiver" ? s.senderWs : s.receiverWs;
+        safeSendJson(target, msg);
+        if (msg.type === "DECLINE" || msg.type === "TRANSFER_DONE") {
+          sessions.delete(code);
+        }
+        break;
+      }
+    }
+  });
+
+  ws.on("close", () => {
+    if (!boundCode) return;
+    const s = sessions.get(boundCode);
+    if (!s) return;
+    if (role === "sender") {
+      if (s.receiverWs && s.receiverWs.readyState === 1) {
+        safeSendJson(s.receiverWs, { type: "ERROR", message: "Sender disconnected." });
+        s.receiverWs.close();
+      }
+      sessions.delete(boundCode);
+    } else if (role === "receiver") {
+      s.receiverWs = null;
+    }
+  });
+});
+
+// Keep idle waiting sessions alive through cloud load balancers and clean stale ones
+const heartbeatInterval = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [code, s] of sessions.entries()) {
+    if (s.createdAt && s.createdAt < cutoff && !s.receiverWs) {
+      sessions.delete(code);
+    }
+  }
+}, 20000);
+
+wss.on("close", () => clearInterval(heartbeatInterval));
+
+server.listen(PORT, () => {
+  console.log(`AeroDrop zero-wait relay listening on :${PORT}`);
+});

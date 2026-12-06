@@ -1,0 +1,12 @@
+{
+  "name": "aerodrop-zero-wait-relay",
+  "version": "1.0.0",
+  "description": "Zero-storage RAM-to-RAM WebSocket + Apple/Web Bridge relay for AeroDrop",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
