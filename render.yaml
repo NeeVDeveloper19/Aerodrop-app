@@ -2,6 +2,7 @@ services:
   - type: web
     name: aerodrop-relay
     runtime: node
+    region: singapore
     rootDir: relay-server
     plan: free
     buildCommand: npm install

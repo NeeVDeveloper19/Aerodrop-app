@@ -110,6 +110,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     private var outgoingStartedAtMs: Long = 0L
 
     @Volatile
+    private var fastestResolvedRelay: String? = null
+
+    @Volatile
     private var pendingUploadDecision: CompletableDeferred<Boolean>? = null
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -371,7 +374,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             nsdManager.start(_uiState.value.deviceName, port, _uiState.value.activeSession?.code6Digit)
-            relayClient.prewarmRelay(NetworkUtils.resolveEffectiveRelayUrl(_uiState.value.relayServerUrl))
+            val candidates = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+            relayClient.prewarmRelays(candidates) { best ->
+                fastestResolvedRelay = best.wsUrl
+            }
         }
     }
 
@@ -388,6 +394,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             nsdManager.start(_uiState.value.deviceName, _uiState.value.portalPort, _uiState.value.activeSession?.code6Digit)
+            val candidates = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+            relayClient.prewarmRelays(candidates) { best ->
+                fastestResolvedRelay = best.wsUrl
+            }
         }
     }
 
@@ -412,40 +422,83 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun updateRelayServerUrl(url: String) {
-        val normalized = NetworkUtils.normalizeRelayWsUrl(url)
+        val normalized = NetworkUtils.normalizeRelayUrlList(url)
+        fastestResolvedRelay = null
         prefs.edit().putString(KEY_RELAY_URL, normalized).apply()
         _uiState.update { it.copy(relayServerUrl = normalized, relayTestStatus = null) }
+        val candidates = NetworkUtils.resolveCandidateRelayUrls(normalized)
+        relayClient.prewarmRelays(candidates) { best ->
+            fastestResolvedRelay = best.wsUrl
+        }
     }
 
     fun testRelayConnection(rawUrl: String) {
-        val normalized = NetworkUtils.normalizeRelayWsUrl(rawUrl)
-        if (normalized.isBlank()) {
+        val normalizedList = NetworkUtils.normalizeRelayUrlList(rawUrl)
+        val targets = NetworkUtils.resolveCandidateRelayUrls(normalizedList)
+        if (normalizedList.isBlank() && targets.isEmpty()) {
             _uiState.update { it.copy(relayTestStatus = "Enter a wss:// relay URL to test.") }
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(isTestingRelay = true, relayTestStatus = "Connecting to $normalized...") }
-            val result = relayClient.testRelayConnection(normalized)
-            result.fold(
-                onSuccess = { latencyMs ->
-                    prefs.edit().putString(KEY_RELAY_URL, normalized).apply()
+            val probeTargets = if (normalizedList.isNotBlank()) {
+                normalizedList.split(',').map { it.trim() }.filter { it.isNotBlank() }
+            } else {
+                targets
+            }
+            _uiState.update {
+                it.copy(
+                    isTestingRelay = true,
+                    relayTestStatus = "Testing ${probeTargets.size} relay server(s)..."
+                )
+            }
+            if (probeTargets.size > 1) {
+                val best = relayClient.selectFastestRelay(probeTargets, probeTimeoutMs = 8000L)
+                if (best != null) {
+                    fastestResolvedRelay = best.wsUrl
+                    prefs.edit().putString(KEY_RELAY_URL, normalizedList).apply()
+                    val pipeTag = if (best.supportsPipe) "6x Pipe" else "WebSocket"
                     _uiState.update {
                         it.copy(
-                            relayServerUrl = normalized,
+                            relayServerUrl = normalizedList,
                             isTestingRelay = false,
-                            relayTestStatus = "Connected • ${latencyMs}ms latency (saved!)"
+                            relayTestStatus = "Connected • Fastest: ${best.wsUrl} (${best.latencyMs}ms, $pipeTag)"
                         )
                     }
-                },
-                onFailure = { err ->
+                } else {
                     _uiState.update {
                         it.copy(
                             isTestingRelay = false,
-                            relayTestStatus = "Failed: ${err.message ?: "Could not reach relay"}"
+                            relayTestStatus = "Failed: None of the ${probeTargets.size} relays responded."
                         )
                     }
                 }
-            )
+            } else {
+                val single = probeTargets.first()
+                val result = relayClient.testRelayConnection(single)
+                result.fold(
+                    onSuccess = { latencyMs ->
+                        fastestResolvedRelay = single
+                        if (normalizedList.isNotBlank()) {
+                            prefs.edit().putString(KEY_RELAY_URL, normalizedList).apply()
+                        }
+                        _uiState.update {
+                            it.copy(
+                                relayServerUrl = normalizedList,
+                                isTestingRelay = false,
+                                relayTestStatus = "Connected • ${latencyMs}ms latency (saved!)"
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(
+                                isTestingRelay = false,
+                                relayTestStatus = "Failed: ${err.message ?: "Could not reach relay"}"
+                            )
+                        }
+                    }
+                )
+            }
         }
     }
 
@@ -496,7 +549,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             if (!cachedIp.isNullOrBlank()) add("http://$cachedIp:$port")
         }
         val localUrl = cachedIp?.let { "http://$it:$port/?code=$code" } ?: ""
-        val effectiveRelayUrl = NetworkUtils.resolveEffectiveRelayUrl(_uiState.value.relayServerUrl)
+        val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+        val effectiveRelayUrl = fastestResolvedRelay?.takeIf { it in candidateRelays }
+            ?: candidateRelays.firstOrNull().orEmpty()
         val relayWebUrl = NetworkUtils.relayWsToWebUrl(effectiveRelayUrl, code)
         val smartShareUrl = NetworkUtils.buildSmartShareLink(code, relayWebUrl, initialDirectUrls)
         val totalBytes = files.sumOf { it.sizeBytes }
@@ -819,9 +874,13 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            // 2. Otherwise look up via ZeroWaitRelayClient (link-derived, built-in, custom, or loopback)
-            val effectiveRelay = parsed.relayWsUrl ?: NetworkUtils.resolveEffectiveRelayUrl(_uiState.value.relayServerUrl)
-            if (effectiveRelay.isBlank() && !relayClient.hasLoopbackOfferFor(code)) {
+            // 2. Otherwise look up via ZeroWaitRelayClient (link-derived, or race all configured regions)
+            val candidateRelays = if (parsed.relayWsUrl != null) {
+                listOf(parsed.relayWsUrl)
+            } else {
+                NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+            }
+            if (candidateRelays.isEmpty() && !relayClient.hasLoopbackOfferFor(code)) {
                 _uiState.update {
                     it.copy(
                         isLookingUpCode = false,
@@ -831,7 +890,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 return@launch
             }
 
-            val result = relayClient.lookupOfferByCode(effectiveRelay, code)
+            val result = relayClient.lookupOfferAcrossRelays(candidateRelays, code)
             result.fold(
                 onSuccess = { (offer, transport) ->
                     // Auto-upgrade to direct P2P stream if any sender directUrl (Wi-Fi/IPv6/UPnP) is reachable!

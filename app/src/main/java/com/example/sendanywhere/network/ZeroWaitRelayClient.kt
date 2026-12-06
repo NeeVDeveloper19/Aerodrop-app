@@ -20,6 +20,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -46,8 +47,16 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+
+data class RelayProbeResult(
+    val wsUrl: String,
+    val latencyMs: Long,
+    val supportsPipe: Boolean
+)
 
 class ZeroWaitRelayClient(
     private val context: Context,
@@ -55,10 +64,10 @@ class ZeroWaitRelayClient(
 ) {
     private val client = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
-            maxRequests = 32
+            maxRequests = 40
             maxRequestsPerHost = 16
         })
-        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(0, TimeUnit.MILLISECONDS)
@@ -161,22 +170,56 @@ class ZeroWaitRelayClient(
         }
     }
 
-    fun prewarmRelay(relayUrl: String) {
-        val httpBase = wsToHttpBase(relayUrl) ?: return
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                val req = Request.Builder().url("$httpBase/health").get().build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val body = resp.body.string()
-                        val json = runCatching { JSONObject(body) }.getOrNull()
-                        if (json != null) {
-                            pipeSupportCache[httpBase] = json.optBoolean("pipe", false)
+    suspend fun selectFastestRelay(
+        candidateWsUrls: List<String>,
+        probeTimeoutMs: Long = 3500L
+    ): RelayProbeResult? = withContext(Dispatchers.IO) {
+        val cleanList = candidateWsUrls.map { NetworkUtils.normalizeRelayWsUrl(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (cleanList.isEmpty()) return@withContext null
+
+        val probeClient = client.newBuilder()
+            .connectTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(probeTimeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+
+        val results = coroutineScope {
+            cleanList.map { wsUrl ->
+                async(Dispatchers.IO) {
+                    val httpBase = wsToHttpBase(wsUrl) ?: return@async null
+                    val startMs = System.currentTimeMillis()
+                    runCatching {
+                        val req = Request.Builder().url("$httpBase/health").get().build()
+                        probeClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                            val json = runCatching { JSONObject(resp.body.string()) }.getOrNull()
+                            val supportsPipe = json?.optBoolean("pipe", false) == true
+                            pipeSupportCache[httpBase] = supportsPipe
+                            RelayProbeResult(wsUrl = wsUrl, latencyMs = elapsed, supportsPipe = supportsPipe)
                         }
-                    }
+                    }.getOrNull()
                 }
+            }.awaitAll().filterNotNull()
+        }
+
+        // Prefer pipe-capable relays, then lowest measured latency
+        results.minWithOrNull(compareByDescending<RelayProbeResult> { it.supportsPipe }.thenBy { it.latencyMs })
+    }
+
+    fun prewarmRelays(candidateWsUrls: List<String>, onBestSelected: (RelayProbeResult) -> Unit = {}) {
+        if (candidateWsUrls.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val best = selectFastestRelay(candidateWsUrls, probeTimeoutMs = 15000L)
+            if (best != null) {
+                onBestSelected(best)
             }
         }
+    }
+
+    fun prewarmRelay(relayUrl: String) {
+        prewarmRelays(listOf(relayUrl))
     }
 
     private suspend fun supportsRawHttpPipe(relayHttpBase: String): Boolean = withContext(Dispatchers.IO) {
@@ -594,6 +637,85 @@ class ZeroWaitRelayClient(
         }
     }
 
+    private data class RelayLookupMatch(
+        val offer: IncomingTransferOffer,
+        val wsUrl: String,
+        val ws: WebSocket,
+        val frameChannel: Channel<WsFrame>
+    )
+
+    suspend fun lookupOfferAcrossRelays(
+        candidateWsUrls: List<String>,
+        code: String
+    ): Result<Pair<IncomingTransferOffer, RelayTransportMode>> = withContext(Dispatchers.IO) {
+        val local = loopbackOffer
+        if (local != null && local.code == code) {
+            val offer = IncomingTransferOffer(
+                offerId = UUID.randomUUID().toString(),
+                code = code,
+                senderName = local.senderName,
+                senderPlatform = DevicePlatform.ANDROID,
+                files = local.files.mapIndexed { idx, f ->
+                    RemoteFileDescriptor(idx, f.name, f.sizeBytes, f.mimeType)
+                },
+                totalBytes = local.files.sumOf { it.sizeBytes },
+                mode = ShareMode.ANYWHERE
+            )
+            return@withContext Result.success(offer to RelayTransportMode.ON_DEVICE_LOOPBACK)
+        }
+
+        val cleanList = candidateWsUrls.map { NetworkUtils.normalizeRelayWsUrl(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (cleanList.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "Key $code was not found on nearby Wi-Fi. To receive across 4G/5G or different cities, paste the sender's share link or add your wss:// relay in Settings."
+                )
+            )
+        }
+
+        if (cleanList.size == 1) {
+            return@withContext lookupOfferByCode(cleanList.first(), code)
+        }
+
+        val winnerDeferred = CompletableDeferred<RelayLookupMatch?>()
+        val remaining = AtomicInteger(cleanList.size)
+        val firstError = AtomicReference<String?>(null)
+
+        coroutineScope {
+            val probeJobs = cleanList.map { wsUrl ->
+                launch(Dispatchers.IO) {
+                    val res = lookupSingleRelay(wsUrl, code)
+                    res.fold(
+                        onSuccess = { match ->
+                            if (!winnerDeferred.complete(match)) {
+                                runCatching { match.ws.close(1000, "Resolved elsewhere") }
+                                match.frameChannel.close()
+                            }
+                        },
+                        onFailure = { err ->
+                            firstError.compareAndSet(null, err.message)
+                            if (remaining.decrementAndGet() == 0) {
+                                winnerDeferred.complete(null)
+                            }
+                        }
+                    )
+                }
+            }
+            val winner = winnerDeferred.await()
+            probeJobs.forEach { it.cancel() }
+            if (winner != null) {
+                activeRelayWsUrl = winner.wsUrl
+                activeWebSocket = winner.ws
+                receiverFrameChannel = winner.frameChannel
+                Result.success(winner.offer to RelayTransportMode.CLOUD_P2P_RELAY)
+            } else {
+                Result.failure(IllegalStateException(firstError.get() ?: "No sender found for key $code."))
+            }
+        }
+    }
+
     suspend fun lookupOfferByCode(
         relayUrl: String,
         code: String
@@ -615,7 +737,6 @@ class ZeroWaitRelayClient(
         }
 
         val normalizedUrl = NetworkUtils.normalizeRelayWsUrl(relayUrl)
-        activeRelayWsUrl = normalizedUrl
         if (normalizedUrl.isBlank()) {
             return@withContext Result.failure(
                 IllegalStateException(
@@ -624,14 +745,27 @@ class ZeroWaitRelayClient(
             )
         }
 
+        lookupSingleRelay(normalizedUrl, code).map { match ->
+            activeRelayWsUrl = match.wsUrl
+            activeWebSocket = match.ws
+            receiverFrameChannel = match.frameChannel
+            match.offer to RelayTransportMode.CLOUD_P2P_RELAY
+        }
+    }
+
+    private suspend fun lookupSingleRelay(
+        normalizedUrl: String,
+        code: String
+    ): Result<RelayLookupMatch> = suspendCancellableCoroutine { cont ->
         val frameChannel = Channel<WsFrame>(capacity = 256)
-        receiverFrameChannel = frameChannel
-        val deferred = CompletableDeferred<Result<Pair<IncomingTransferOffer, RelayTransportMode>>>()
+        val settled = AtomicBoolean(false)
         val req = runCatching { Request.Builder().url(normalizedUrl).build() }
             .getOrElse {
-                return@withContext Result.failure(IllegalArgumentException("Invalid relay URL: $relayUrl"))
+                cont.resume(Result.failure(IllegalArgumentException("Invalid relay URL: $normalizedUrl")))
+                return@suspendCancellableCoroutine
             }
 
+        lateinit var timeoutJob: Job
         val ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send(JSONObject().apply {
@@ -641,7 +775,7 @@ class ZeroWaitRelayClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!deferred.isCompleted) {
+                if (!settled.get()) {
                     val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
                     if (msg.optString("type") == "OFFER") {
                         val arr = msg.optJSONArray("files") ?: JSONArray()
@@ -679,11 +813,17 @@ class ZeroWaitRelayClient(
                             mode = ShareMode.ANYWHERE,
                             directUrls = directUrls
                         )
-                        activeWebSocket = webSocket
-                        deferred.complete(Result.success(offer to RelayTransportMode.CLOUD_P2P_RELAY))
+                        if (settled.compareAndSet(false, true)) {
+                            timeoutJob.cancel()
+                            cont.resume(Result.success(RelayLookupMatch(offer, normalizedUrl, webSocket, frameChannel)))
+                        }
                     } else if (msg.optString("type") == "ERROR") {
-                        deferred.complete(Result.failure(IllegalStateException(msg.optString("message", "Code not found"))))
+                        if (settled.compareAndSet(false, true)) {
+                            timeoutJob.cancel()
+                            cont.resume(Result.failure(IllegalStateException(msg.optString("message", "Code not found"))))
+                        }
                         webSocket.close(1000, "Error")
+                        frameChannel.close()
                     }
                 } else {
                     frameChannel.trySend(WsFrame.Text(text))
@@ -696,8 +836,10 @@ class ZeroWaitRelayClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val err = t.message ?: "Relay connection failed"
-                if (!deferred.isCompleted) {
-                    deferred.complete(Result.failure(IllegalStateException(err)))
+                if (settled.compareAndSet(false, true)) {
+                    timeoutJob.cancel()
+                    frameChannel.close()
+                    cont.resume(Result.failure(IllegalStateException(err)))
                 } else {
                     frameChannel.trySend(WsFrame.Failure(err))
                 }
@@ -708,16 +850,22 @@ class ZeroWaitRelayClient(
             }
         })
 
-        val timeoutJob = scope.launch {
+        timeoutJob = scope.launch {
             delay(25000L)
-            if (!deferred.isCompleted) {
+            if (settled.compareAndSet(false, true)) {
                 ws.close(1000, "Timeout")
-                deferred.complete(Result.failure(IllegalStateException("No sender found for key $code (timed out).")))
+                frameChannel.close()
+                cont.resume(Result.failure(IllegalStateException("No sender found for key $code (timed out).")))
             }
         }
-        val result = deferred.await()
-        timeoutJob.cancel()
-        result
+
+        cont.invokeOnCancellation {
+            timeoutJob.cancel()
+            if (settled.compareAndSet(false, true)) {
+                runCatching { ws.close(1000, "Cancelled") }
+                frameChannel.close()
+            }
+        }
     }
 
     suspend fun acceptAndStreamDownload(

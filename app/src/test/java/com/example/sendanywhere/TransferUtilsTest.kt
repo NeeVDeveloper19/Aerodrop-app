@@ -176,7 +176,7 @@ class TransferUtilsTest {
             assertEquals(medium[i - 1].end + 1L, medium[i].start)
         }
 
-        val largeSize = 128L * 1024L * 1024L + 12345L
+        val largeSize = 96L * 1024L * 1024L + 12345L
         val large = NetworkUtils.computeParallelRanges(largeSize)
         assertEquals(6, large.size)
         assertEquals(0L, large.first().start)
@@ -185,5 +185,24 @@ class TransferUtilsTest {
         for (i in 1 until large.size) {
             assertEquals(large[i - 1].end + 1L, large[i].start)
         }
+
+        val jumboSize = 256L * 1024L * 1024L + 999L
+        val jumbo = NetworkUtils.computeParallelRanges(jumboSize)
+        assertEquals(8, jumbo.size)
+        assertEquals(0L, jumbo.first().start)
+        assertEquals(jumboSize - 1L, jumbo.last().end)
+        assertEquals(jumboSize, jumbo.sumOf { it.length })
+        for (i in 1 until jumbo.size) {
+            assertEquals(jumbo[i - 1].end + 1L, jumbo[i].start)
+        }
+    }
+
+    @Test
+    fun resolveCandidateRelayUrls_mergesCustomCommaSeparatedAndDefaultRelays() {
+        val list = NetworkUtils.resolveCandidateRelayUrls("https://india.example.com, wss://sg.example.com/")
+        assertEquals(3, list.size)
+        assertEquals("wss://india.example.com", list[0])
+        assertEquals("wss://sg.example.com", list[1])
+        assertEquals(NetworkUtils.DEFAULT_PUBLIC_RELAY_URL, list[2])
     }
 }

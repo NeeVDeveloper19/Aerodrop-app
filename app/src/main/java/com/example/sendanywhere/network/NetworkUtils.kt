@@ -39,7 +39,11 @@ object NetworkUtils {
         if (totalBytes < minParallelBytes) {
             return listOf(ByteRange(index = 0, start = 0L, end = totalBytes - 1L))
         }
-        val streamCount = if (totalBytes >= 32L * 1024L * 1024L) 6 else 4
+        val streamCount = when {
+            totalBytes >= 128L * 1024L * 1024L -> 8
+            totalBytes >= 32L * 1024L * 1024L -> 6
+            else -> 4
+        }
         val chunkSize = totalBytes / streamCount
         val ranges = ArrayList<ByteRange>(streamCount)
         var offset = 0L
@@ -52,16 +56,34 @@ object NetworkUtils {
     }
 
     /**
-     * Optional built-in global zero-storage relay URL (deployed from `relay-server/`).
-     * When set before building a release APK, every user gets global 4G/5G Anywhere transfers
-     * out-of-the-box without manually configuring anything in Settings.
+     * Built-in global zero-storage relay URL(s) (deployed from `relay-server/`).
+     * Supports multiple comma-separated regional relays; AeroDrop auto-selects the lowest-latency
+     * relay for the sender and races all regions automatically when looking up a 6-digit key.
      */
     const val DEFAULT_PUBLIC_RELAY_URL = "wss://aerodrop-relay.onrender.com"
 
+    fun resolveCandidateRelayUrls(userConfiguredUrl: String): List<String> {
+        val custom = userConfiguredUrl
+            .split(',', '\n', ';')
+            .map { normalizeRelayWsUrl(it) }
+            .filter { it.isNotBlank() }
+        val builtIn = DEFAULT_PUBLIC_RELAY_URL
+            .split(',', '\n', ';')
+            .map { normalizeRelayWsUrl(it) }
+            .filter { it.isNotBlank() }
+        return (custom + builtIn).distinct()
+    }
+
+    fun normalizeRelayUrlList(raw: String): String {
+        return raw.split(',', '\n', ';')
+            .map { normalizeRelayWsUrl(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .joinToString(", ")
+    }
+
     fun resolveEffectiveRelayUrl(userConfiguredUrl: String): String {
-        val custom = normalizeRelayWsUrl(userConfiguredUrl)
-        if (custom.isNotBlank()) return custom
-        return normalizeRelayWsUrl(DEFAULT_PUBLIC_RELAY_URL)
+        return resolveCandidateRelayUrls(userConfiguredUrl).firstOrNull().orEmpty()
     }
 
     fun generate6DigitCode(): String {

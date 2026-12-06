@@ -1390,8 +1390,8 @@ fun CrossPlatformAndSettingsSheet(
             OutlinedTextField(
                 value = relayDraft,
                 onValueChange = { relayDraft = it },
-                label = { Text("Optional Custom Relay (wss://...)") },
-                placeholder = { Text("wss://your-aerodrop-relay.onrender.com") },
+                label = { Text("Custom / Multi-Region Relays (wss://...)") },
+                placeholder = { Text("wss://india-relay..., wss://sg-relay...") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp)
@@ -1434,7 +1434,7 @@ fun CrossPlatformAndSettingsSheet(
                     }
                 }
                 Text(
-                    text = relayTestStatus ?: "Optional for developers: direct P2P & Wi-Fi work automatically; custom relay adds strict-CGNAT fallback.",
+                    text = relayTestStatus ?: "Supports one URL or comma-separated regional URLs. AeroDrop automatically picks the fastest nearest server.",
                     style = MaterialTheme.typography.labelSmall,
                     color = when {
                         relayTestStatus?.startsWith("Connected") == true -> EmeraldMint
