@@ -836,7 +836,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 onSuccess = { (offer, transport) ->
                     // Auto-upgrade to direct P2P stream if any sender directUrl (Wi-Fi/IPv6/UPnP) is reachable!
                     val upgradedOffer = if (offer.directUrls.isNotEmpty()) {
-                        probeFirstReachableDirectOffer(offer.directUrls, code, timeoutMs = 1200L)
+                        probeFirstReachableDirectOffer(offer.directUrls, code, timeoutMs = 2200L)
                             ?.copy(mode = ShareMode.ANYWHERE)
                     } else {
                         null

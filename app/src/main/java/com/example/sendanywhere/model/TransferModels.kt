@@ -29,8 +29,8 @@ enum class TransferState {
 }
 
 enum class RelayTransportMode(val label: String) {
-    LOCAL_WIFI_PORTAL("Direct Wi-Fi / P2P Stream"),
-    CLOUD_P2P_RELAY("Zero-Wait Global Stream"),
+    LOCAL_WIFI_PORTAL("Direct Multi-Stream P2P"),
+    CLOUD_P2P_RELAY("Zero-Wait Multi-Stream Relay"),
     ON_DEVICE_LOOPBACK("Same-Device / LAN Bridge")
 }
 

@@ -5,15 +5,83 @@ const PORT = process.env.PORT || 8080;
 
 /**
  * In-memory zero-storage session registry:
- * code -> { senderWs, receiverWs, offer }
+ * code -> { senderWs, receiverWs, offer, createdAt }
+ * Active zero-copy HTTP streams:
+ * pipeKey (`code:fileIdx:streamId`) -> { key, code, putReq, putRes, getReq, getRes, timer, closed }
  * Zero file bytes are written to disk or persisted in cloud storage.
  */
 const sessions = new Map();
+const pipes = new Map();
 
 function safeSendJson(ws, payload) {
   if (ws && ws.readyState === 1) {
     ws.send(JSON.stringify(payload));
   }
+}
+
+function cleanupSessionPipes(code) {
+  const prefix = `${code}:`;
+  for (const [key, entry] of pipes.entries()) {
+    if (key.startsWith(prefix)) {
+      entry.closed = true;
+      clearTimeout(entry.timer);
+      if (entry.putReq && !entry.putReq.destroyed) entry.putReq.destroy();
+      if (entry.getRes && !entry.getRes.destroyed) entry.getRes.destroy();
+      pipes.delete(key);
+    }
+  }
+}
+
+function pipePutToGet(entry) {
+  const { putReq, putRes, getRes } = entry;
+  const headers = {
+    "Content-Type": "application/octet-stream",
+    "Cache-Control": "no-store",
+    "X-Accel-Buffering": "no"
+  };
+  if (putReq.headers["content-length"]) {
+    headers["Content-Length"] = putReq.headers["content-length"];
+  }
+  getRes.writeHead(200, headers);
+  let finished = false;
+  const cleanup = () => {
+    if (entry.closed) return;
+    entry.closed = true;
+    clearTimeout(entry.timer);
+    pipes.delete(entry.key);
+  };
+  putReq.on("end", () => {
+    finished = true;
+    if (!putRes.writableEnded) {
+      putRes.writeHead(200, { "Content-Type": "application/json" });
+      putRes.end('{"ok":true}');
+    }
+    cleanup();
+  });
+  putReq.on("aborted", () => {
+    if (!finished && !getRes.destroyed) getRes.destroy();
+    cleanup();
+  });
+  putReq.on("error", () => {
+    if (!getRes.destroyed) getRes.destroy();
+    cleanup();
+  });
+  getRes.on("close", () => {
+    if (!finished && !putReq.destroyed) putReq.destroy();
+    if (!putRes.writableEnded) {
+      try {
+        putRes.writeHead(499);
+        putRes.end();
+      } catch {}
+    }
+    cleanup();
+  });
+  getRes.on("error", () => {
+    if (!putReq.destroyed) putReq.destroy();
+    cleanup();
+  });
+  putReq.pipe(getRes);
+  putReq.resume();
 }
 
 function buildWebPortalHtml() {
@@ -113,9 +181,6 @@ function joinOffer() {
         document.getElementById('offerBox').innerHTML = html;
       } else if (msg.type === 'FILE_START') {
         chunks = []; currentFileName = msg.name || 'file';
-        if (window.showSaveFilePicker && msg.sizeBytes > 32 * 1024 * 1024) {
-          // Optional direct-to-disk streaming if user granted picker earlier
-        }
       } else if (msg.type === 'FILE_END') {
         if (fileWritable) {
           await fileWritable.close();
@@ -173,11 +238,118 @@ async function acceptStream() {
 }
 
 const server = http.createServer((req, res) => {
-  if (req.url === "/health") {
+  const path = (req.url || "/").split("?")[0];
+  if (path === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size }));
+    res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size, pipe: true }));
     return;
   }
+
+  if (path.startsWith("/pipe/")) {
+    const parts = path.slice(6).split("/");
+    if (parts.length !== 3) {
+      res.writeHead(400);
+      res.end("Invalid pipe path");
+      return;
+    }
+    const [code, fileIdx, streamId] = parts;
+    if (!sessions.has(code)) {
+      res.writeHead(404);
+      res.end("Session not found");
+      return;
+    }
+    const pipeKey = `${code}:${fileIdx}:${streamId}`;
+    req.socket?.setNoDelay?.(true);
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    if (req.method === "PUT") {
+      const existing = pipes.get(pipeKey);
+      if (existing && existing.getRes && !existing.closed) {
+        clearTimeout(existing.timer);
+        existing.putReq = req;
+        existing.putRes = res;
+        pipePutToGet(existing);
+      } else if (!existing) {
+        req.pause();
+        const entry = {
+          key: pipeKey,
+          code,
+          putReq: req,
+          putRes: res,
+          getReq: null,
+          getRes: null,
+          closed: false,
+          timer: setTimeout(() => {
+            entry.closed = true;
+            pipes.delete(pipeKey);
+            if (!res.writableEnded) {
+              res.writeHead(504);
+              res.end("Receiver pipe timeout");
+            }
+            if (!req.destroyed) req.destroy();
+          }, 30000)
+        };
+        pipes.set(pipeKey, entry);
+        req.on("aborted", () => {
+          if (!entry.getRes && !entry.closed) {
+            entry.closed = true;
+            clearTimeout(entry.timer);
+            pipes.delete(pipeKey);
+          }
+        });
+      } else {
+        res.writeHead(409);
+        res.end("Duplicate PUT pipe");
+      }
+      return;
+    }
+
+    if (req.method === "GET") {
+      const existing = pipes.get(pipeKey);
+      if (existing && existing.putReq && !existing.closed) {
+        clearTimeout(existing.timer);
+        existing.getReq = req;
+        existing.getRes = res;
+        pipePutToGet(existing);
+      } else if (!existing) {
+        const entry = {
+          key: pipeKey,
+          code,
+          putReq: null,
+          putRes: null,
+          getReq: req,
+          getRes: res,
+          closed: false,
+          timer: setTimeout(() => {
+            entry.closed = true;
+            pipes.delete(pipeKey);
+            if (!res.writableEnded) {
+              res.writeHead(504);
+              res.end("Sender pipe timeout");
+            }
+          }, 30000)
+        };
+        pipes.set(pipeKey, entry);
+        res.on("close", () => {
+          if (!entry.putReq && !entry.closed) {
+            entry.closed = true;
+            clearTimeout(entry.timer);
+            pipes.delete(pipeKey);
+          }
+        });
+      } else {
+        res.writeHead(409);
+        res.end("Duplicate GET pipe");
+      }
+      return;
+    }
+
+    res.writeHead(405);
+    res.end("Method not allowed");
+    return;
+  }
+
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
   res.end(buildWebPortalHtml());
 });
@@ -262,6 +434,8 @@ wss.on("connection", (ws, req) => {
         break;
       }
       case "ACCEPT":
+      case "ACCEPT_PARALLEL":
+      case "PULL_RANGE":
       case "DECLINE":
       case "FILE_START":
       case "FILE_END":
@@ -272,6 +446,7 @@ wss.on("connection", (ws, req) => {
         const target = role === "receiver" ? s.senderWs : s.receiverWs;
         safeSendJson(target, msg);
         if (msg.type === "DECLINE" || msg.type === "TRANSFER_DONE") {
+          cleanupSessionPipes(code);
           sessions.delete(code);
         }
         break;
@@ -288,9 +463,11 @@ wss.on("connection", (ws, req) => {
         safeSendJson(s.receiverWs, { type: "ERROR", message: "Sender disconnected." });
         s.receiverWs.close();
       }
+      cleanupSessionPipes(boundCode);
       sessions.delete(boundCode);
     } else if (role === "receiver") {
       s.receiverWs = null;
+      cleanupSessionPipes(boundCode);
     }
   });
 });
@@ -305,6 +482,7 @@ const heartbeatInterval = setInterval(() => {
   const cutoff = Date.now() - 2 * 60 * 60 * 1000;
   for (const [code, s] of sessions.entries()) {
     if (s.createdAt && s.createdAt < cutoff && !s.receiverWs) {
+      cleanupSessionPipes(code);
       sessions.delete(code);
     }
   }

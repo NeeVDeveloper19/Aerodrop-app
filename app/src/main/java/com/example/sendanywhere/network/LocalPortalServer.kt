@@ -11,10 +11,14 @@ import com.example.sendanywhere.utils.FileStorageHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,12 +28,15 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,9 +70,18 @@ class LocalPortalServer(
     private var offeredFiles: List<SelectedFileItem> = emptyList()
 
     private val totalServedBytes = AtomicLong(0L)
+    private val outgoingTickLock = Any()
+    @Volatile
+    private var lastOutgoingTickMs: Long = 0L
+    private var outgoingBytesSinceTick: Long = 0L
+    private val outgoingCompletedFired = AtomicBoolean(false)
 
     private val httpClient = OkHttpClient.Builder()
-        .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 16
+        })
+        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(0, TimeUnit.MILLISECONDS)
@@ -92,12 +108,22 @@ class LocalPortalServer(
         activeCode = code
         offeredFiles = files
         totalServedBytes.set(0L)
+        outgoingCompletedFired.set(false)
+        synchronized(outgoingTickLock) {
+            lastOutgoingTickMs = 0L
+            outgoingBytesSinceTick = 0L
+        }
     }
 
     fun clearOfferedFiles() {
         activeCode = ""
         offeredFiles = emptyList()
         totalServedBytes.set(0L)
+        outgoingCompletedFired.set(false)
+        synchronized(outgoingTickLock) {
+            lastOutgoingTickMs = 0L
+            outgoingBytesSinceTick = 0L
+        }
     }
 
     fun stopServer() {
@@ -124,117 +150,129 @@ class LocalPortalServer(
         socket.use { client ->
             runCatching {
                 client.tcpNoDelay = true
-                client.sendBufferSize = 512 * 1024
-                client.receiveBufferSize = 512 * 1024
+                client.sendBufferSize = 1024 * 1024
+                client.receiveBufferSize = 1024 * 1024
             }
-            client.soTimeout = 30000
-            val input = BufferedInputStream(client.getInputStream(), 256 * 1024)
-            val output = BufferedOutputStream(client.getOutputStream(), 256 * 1024)
+            val input = BufferedInputStream(client.getInputStream(), 512 * 1024)
+            val output = BufferedOutputStream(client.getOutputStream(), 512 * 1024)
 
-            val requestLine = readLineCrlf(input) ?: return
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0].uppercase()
-            val fullPath = parts[1]
-            val pathOnly = fullPath.substringBefore("?")
-            val query = fullPath.substringAfter("?", "")
+            while (running.get()) {
+                client.soTimeout = 30000
+                val requestLine = readLineCrlf(input) ?: break
+                if (requestLine.isBlank()) continue
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) break
+                val method = parts[0].uppercase()
+                val fullPath = parts[1]
+                val pathOnly = fullPath.substringBefore("?")
+                val query = fullPath.substringAfter("?", "")
 
-            val headers = mutableMapOf<String, String>()
-            while (true) {
-                val line = readLineCrlf(input) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    val key = line.substring(0, colon).trim().lowercase()
-                    val value = line.substring(colon + 1).trim()
-                    headers[key] = value
-                }
-            }
-
-            // Disable socket timeout for long-running streaming & user accept prompts
-            client.soTimeout = 0
-
-            val userAgent = headers["user-agent"]
-            val platform = NetworkUtils.detectPlatformFromUserAgent(userAgent)
-
-            when {
-                method == "OPTIONS" -> {
-                    val extra = "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n" +
-                        "Access-Control-Allow-Headers: *\r\n"
-                    writeResponseHeader(output, "204 No Content", "text/plain", 0L, extra)
-                    output.flush()
-                }
-
-                method == "GET" && pathOnly == "/" -> {
-                    val html = WebPortalHtml.buildHtml(deviceNameProvider()).toByteArray(Charsets.UTF_8)
-                    writeResponseHeader(output, "200 OK", "text/html; charset=utf-8", html.size.toLong())
-                    output.write(html)
-                    output.flush()
-                }
-
-                method == "GET" && pathOnly == "/api/info" -> {
-                    val json = buildOfferJson().toByteArray(Charsets.UTF_8)
-                    writeResponseHeader(output, "200 OK", "application/json; charset=utf-8", json.size.toLong())
-                    output.write(json)
-                    output.flush()
-                }
-
-                method == "POST" && pathOnly == "/api/accept" -> {
-                    val reqCode = parseQueryParam(query, "code") ?: activeCode
-                    if (reqCode == activeCode && offeredFiles.isNotEmpty()) {
-                        onReceiverAccepted(reqCode, platform)
-                        val body = """{"accepted":true}""".toByteArray(Charsets.UTF_8)
-                        writeResponseHeader(output, "200 OK", "application/json", body.size.toLong())
-                        output.write(body)
-                    } else {
-                        val body = """{"accepted":false}""".toByteArray(Charsets.UTF_8)
-                        writeResponseHeader(output, "404 Not Found", "application/json", body.size.toLong())
-                        output.write(body)
+                val headers = mutableMapOf<String, String>()
+                while (true) {
+                    val line = readLineCrlf(input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        val key = line.substring(0, colon).trim().lowercase()
+                        val value = line.substring(colon + 1).trim()
+                        headers[key] = value
                     }
-                    output.flush()
                 }
 
-                (method == "GET" || method == "HEAD") && pathOnly.startsWith("/api/download/") -> {
-                    val indexStr = pathOnly.removePrefix("/api/download/")
-                    val index = indexStr.toIntOrNull()
-                    val files = offeredFiles
-                    if (index == null || index !in files.indices) {
-                        val msg = "File not found".toByteArray()
-                        writeResponseHeader(output, "404 Not Found", "text/plain", msg.size.toLong())
-                        if (method == "GET") output.write(msg)
+                // Disable socket timeout for long-running streaming & user accept prompts
+                client.soTimeout = 0
+
+                val wantsClose = headers["connection"]?.equals("close", ignoreCase = true) == true
+                val keepAlive = !wantsClose
+                val userAgent = headers["user-agent"]
+                val platform = NetworkUtils.detectPlatformFromUserAgent(userAgent)
+
+                when {
+                    method == "OPTIONS" -> {
+                        val extra = "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n" +
+                            "Access-Control-Allow-Headers: *\r\n"
+                        writeResponseHeader(output, "204 No Content", "text/plain", 0L, extra, keepAlive)
                         output.flush()
-                        return
                     }
-                    if (method == "HEAD") {
-                        val f = files[index]
-                        val extra = "Accept-Ranges: bytes\r\n"
-                        writeResponseHeader(output, "200 OK", f.mimeType, f.sizeBytes, extra)
+
+                    method == "GET" && pathOnly == "/" -> {
+                        val html = WebPortalHtml.buildHtml(deviceNameProvider()).toByteArray(Charsets.UTF_8)
+                        writeResponseHeader(output, "200 OK", "text/html; charset=utf-8", html.size.toLong(), keepAlive = keepAlive)
+                        output.write(html)
                         output.flush()
-                        return
                     }
-                    onReceiverAccepted(activeCode, platform)
-                    streamFileToSocket(
-                        file = files[index],
-                        isLastFile = (index == files.lastIndex),
-                        rangeHeader = headers["range"],
-                        output = output
-                    )
-                }
 
-                method == "POST" && pathOnly == "/api/upload" -> {
-                    handleIncomingUpload(input, output, headers, platform)
-                }
+                    method == "GET" && pathOnly == "/api/info" -> {
+                        val json = buildOfferJson().toByteArray(Charsets.UTF_8)
+                        writeResponseHeader(output, "200 OK", "application/json; charset=utf-8", json.size.toLong(), keepAlive = keepAlive)
+                        output.write(json)
+                        output.flush()
+                    }
 
-                method == "POST" && pathOnly == "/api/offer-notify" -> {
-                    handleIncomingOfferNotify(client, input, output, headers)
-                }
+                    method == "POST" && pathOnly == "/api/accept" -> {
+                        val reqCode = parseQueryParam(query, "code") ?: activeCode
+                        if (reqCode == activeCode && offeredFiles.isNotEmpty()) {
+                            onReceiverAccepted(reqCode, platform)
+                            val body = """{"accepted":true}""".toByteArray(Charsets.UTF_8)
+                            writeResponseHeader(output, "200 OK", "application/json", body.size.toLong(), keepAlive = keepAlive)
+                            output.write(body)
+                        } else {
+                            val body = """{"accepted":false}""".toByteArray(Charsets.UTF_8)
+                            writeResponseHeader(output, "404 Not Found", "application/json", body.size.toLong(), keepAlive = keepAlive)
+                            output.write(body)
+                        }
+                        output.flush()
+                    }
 
-                else -> {
-                    val body = "Not Found".toByteArray()
-                    writeResponseHeader(output, "404 Not Found", "text/plain", body.size.toLong())
-                    output.write(body)
-                    output.flush()
+                    (method == "GET" || method == "HEAD") && pathOnly.startsWith("/api/download/") -> {
+                        val indexStr = pathOnly.removePrefix("/api/download/")
+                        val index = indexStr.toIntOrNull()
+                        val files = offeredFiles
+                        if (index == null || index !in files.indices) {
+                            val msg = "File not found".toByteArray()
+                            writeResponseHeader(output, "404 Not Found", "text/plain", msg.size.toLong(), keepAlive = keepAlive)
+                            if (method == "GET") output.write(msg)
+                            output.flush()
+                            if (!keepAlive) break
+                            continue
+                        }
+                        val targetFile = files[index]
+                        if (method == "HEAD") {
+                            val extra = "Accept-Ranges: bytes\r\n"
+                            writeResponseHeader(output, "200 OK", targetFile.mimeType, targetFile.sizeBytes, extra, keepAlive && targetFile.sizeBytes >= 0)
+                            output.flush()
+                            if (!keepAlive) break
+                            continue
+                        }
+                        onReceiverAccepted(activeCode, platform)
+                        val streamKeepAlive = keepAlive && targetFile.sizeBytes > 0L
+                        streamFileToSocket(
+                            file = targetFile,
+                            isLastFile = (index == files.lastIndex),
+                            rangeHeader = headers["range"],
+                            keepAlive = streamKeepAlive,
+                            output = output
+                        )
+                        if (!streamKeepAlive) break
+                    }
+
+                    method == "POST" && pathOnly == "/api/upload" -> {
+                        handleIncomingUpload(input, output, headers, platform)
+                        break
+                    }
+
+                    method == "POST" && pathOnly == "/api/offer-notify" -> {
+                        handleIncomingOfferNotify(client, input, output, headers)
+                    }
+
+                    else -> {
+                        val body = "Not Found".toByteArray()
+                        writeResponseHeader(output, "404 Not Found", "text/plain", body.size.toLong(), keepAlive = keepAlive)
+                        output.write(body)
+                        output.flush()
+                    }
                 }
+                if (!keepAlive) break
             }
         }
     }
@@ -263,10 +301,29 @@ class LocalPortalServer(
         return json.toString()
     }
 
+    private fun reportOutgoingChunk(read: Int, isProbeRange: Boolean) {
+        if (isProbeRange || read <= 0) return
+        val totalNow = totalServedBytes.addAndGet(read.toLong())
+        var emitSpeed: Long? = null
+        val now = System.currentTimeMillis()
+        synchronized(outgoingTickLock) {
+            if (lastOutgoingTickMs == 0L) lastOutgoingTickMs = now
+            outgoingBytesSinceTick += read
+            val dt = now - lastOutgoingTickMs
+            if (dt >= 250L) {
+                emitSpeed = (outgoingBytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                lastOutgoingTickMs = now
+                outgoingBytesSinceTick = 0L
+            }
+        }
+        emitSpeed?.let { onOutgoingProgress(totalNow, it) }
+    }
+
     private fun streamFileToSocket(
         file: SelectedFileItem,
         isLastFile: Boolean,
         rangeHeader: String?,
+        keepAlive: Boolean,
         output: OutputStream
     ) {
         val totalSize = file.sizeBytes
@@ -302,51 +359,66 @@ class LocalPortalServer(
         }
 
         val status = if (isPartial) "206 Partial Content" else "200 OK"
-        writeResponseHeader(output, status, file.mimeType, contentLength, extraHeaders)
+        writeResponseHeader(output, status, file.mimeType, contentLength, extraHeaders, keepAlive)
 
-        val stream = context.contentResolver.openInputStream(file.uri)
-            ?: throw IllegalStateException("Cannot open ${file.name}")
-
-        stream.use { input ->
-            if (startByte > 0) {
-                var toSkip = startByte
-                while (toSkip > 0) {
-                    val skipped = input.skip(toSkip)
-                    if (skipped <= 0) break
-                    toSkip -= skipped
+        val bufSize = 512 * 1024
+        val afd = runCatching { context.contentResolver.openAssetFileDescriptor(file.uri, "r") }.getOrNull()
+        if (afd != null) {
+            val fis = FileInputStream(afd.fileDescriptor)
+            try {
+                val channel = fis.channel
+                channel.position(afd.startOffset + startByte)
+                val byteArray = ByteArray(bufSize)
+                val bb = ByteBuffer.wrap(byteArray)
+                var remaining = if (contentLength > 0) contentLength else Long.MAX_VALUE
+                while (remaining > 0) {
+                    bb.clear()
+                    if (remaining < bufSize) {
+                        bb.limit(remaining.toInt())
+                    }
+                    val read = channel.read(bb)
+                    if (read <= 0) break
+                    output.write(byteArray, 0, read)
+                    if (contentLength > 0) remaining -= read
+                    reportOutgoingChunk(read, isProbeRange)
                 }
+            } finally {
+                runCatching { fis.close() }
+                runCatching { afd.close() }
             }
-            val buffer = ByteArray(256 * 1024)
-            var remaining = if (contentLength > 0) contentLength else Long.MAX_VALUE
-            var lastTickTime = System.currentTimeMillis()
-            var bytesSinceTick = 0L
+        } else {
+            val stream = context.contentResolver.openInputStream(file.uri)
+                ?: throw IllegalStateException("Cannot open ${file.name}")
 
-            while (remaining > 0) {
-                val maxRead = minOf(buffer.size.toLong(), remaining).toInt()
-                val read = input.read(buffer, 0, maxRead)
-                if (read == -1) break
-                output.write(buffer, 0, read)
-                if (contentLength > 0) remaining -= read
-
-                if (!isProbeRange) {
-                    val totalNow = totalServedBytes.addAndGet(read.toLong())
-                    bytesSinceTick += read
-                    val now = System.currentTimeMillis()
-                    val dt = now - lastTickTime
-                    if (dt >= 250L) {
-                        val speed = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
-                        onOutgoingProgress(totalNow, speed)
-                        lastTickTime = now
-                        bytesSinceTick = 0L
+            stream.use { input ->
+                if (startByte > 0) {
+                    var toSkip = startByte
+                    while (toSkip > 0) {
+                        val skipped = input.skip(toSkip)
+                        if (skipped <= 0) break
+                        toSkip -= skipped
                     }
                 }
+                val buffer = ByteArray(bufSize)
+                var remaining = if (contentLength > 0) contentLength else Long.MAX_VALUE
+                while (remaining > 0) {
+                    val maxRead = minOf(buffer.size.toLong(), remaining).toInt()
+                    val read = input.read(buffer, 0, maxRead)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    if (contentLength > 0) remaining -= read
+                    reportOutgoingChunk(read, isProbeRange)
+                }
             }
-            output.flush()
-            if (!isProbeRange) {
-                val finalTotal = totalServedBytes.get()
-                onOutgoingProgress(finalTotal, 0L)
-                val grandTotal = offeredFiles.sumOf { it.sizeBytes }
-                if ((grandTotal > 0 && finalTotal >= grandTotal) || (totalSize <= 0 && isLastFile)) {
+        }
+
+        output.flush()
+        if (!isProbeRange) {
+            val finalTotal = totalServedBytes.get()
+            val grandTotal = offeredFiles.sumOf { it.sizeBytes }
+            if ((grandTotal > 0 && finalTotal >= grandTotal) || (totalSize <= 0 && isLastFile)) {
+                if (outgoingCompletedFired.compareAndSet(false, true)) {
+                    onOutgoingProgress(finalTotal, 0L)
                     onOutgoingCompleted()
                 }
             }
@@ -555,7 +627,7 @@ class LocalPortalServer(
             .build()
 
         val found = java.util.concurrent.atomic.AtomicReference<IncomingTransferOffer?>(null)
-        kotlinx.coroutines.coroutineScope {
+        coroutineScope {
             val semaphore = kotlinx.coroutines.sync.Semaphore(32)
             for (i in 1..254) {
                 if (i == selfLastOctet) continue
@@ -674,70 +746,137 @@ class LocalPortalServer(
             runCatching { httpClient.newCall(acceptReq).execute().close() }
 
             val savedUris = mutableListOf<Uri>()
-            var totalReceived = 0L
+            val totalReceived = AtomicLong(0L)
             val startedAt = System.currentTimeMillis()
+            val progressLock = Any()
             var lastTick = startedAt
             var bytesSinceTick = 0L
-            val buf = ByteArray(256 * 1024)
+
+            fun reportReceived(delta: Int) {
+                if (delta <= 0) return
+                val totalNow = totalReceived.addAndGet(delta.toLong())
+                var emitSpeed: Long? = null
+                val now = System.currentTimeMillis()
+                synchronized(progressLock) {
+                    bytesSinceTick += delta
+                    val dt = now - lastTick
+                    if (dt >= 250L) {
+                        emitSpeed = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                        lastTick = now
+                        bytesSinceTick = 0L
+                    }
+                }
+                emitSpeed?.let { onProgress(totalNow, it) }
+            }
 
             for (file in offer.files) {
-                val target = FileStorageHelper.openDownloadTarget(context, file.name, file.mimeType)
-                var fileReceived = 0L
+                val ranges = NetworkUtils.computeParallelRanges(file.sizeBytes)
+                val target = FileStorageHelper.openParallelDownloadTarget(context, file.name, file.mimeType)
                 try {
-                    BufferedOutputStream(target.outputStream, 512 * 1024).use { out ->
-                        var attempt = 0
-                        val maxRetries = 3
-                        while (true) {
-                            try {
-                                val reqBuilder = Request.Builder()
-                                    .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
-                                    .get()
-                                if (fileReceived > 0L) {
-                                    reqBuilder.header("Range", "bytes=$fileReceived-")
-                                }
-                                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                                    if (fileReceived > 0L && resp.code != 206) {
-                                        throw IllegalStateException("Peer does not support resume (HTTP ${resp.code})")
-                                    }
-                                    if (!resp.isSuccessful) {
-                                        throw IllegalStateException("HTTP ${resp.code} downloading ${file.name}")
-                                    }
-                                    val input = resp.body.byteStream()
-                                    while (isActive) {
-                                        val read = input.read(buf)
-                                        if (read == -1) break
-                                        out.write(buf, 0, read)
-                                        fileReceived += read
-                                        totalReceived += read
-                                        bytesSinceTick += read
-                                        val now = System.currentTimeMillis()
-                                        val dt = now - lastTick
-                                        if (dt >= 250L) {
-                                            val speed = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
-                                            onProgress(totalReceived, speed)
-                                            lastTick = now
-                                            bytesSinceTick = 0L
+                    val channel = target.channel
+                    if (channel != null && ranges.size > 1) {
+                        coroutineScope {
+                            ranges.map { range ->
+                                async(Dispatchers.IO) {
+                                    var rangeReceived = 0L
+                                    var attempt = 0
+                                    val maxRetries = 3
+                                    val buf = ByteArray(256 * 1024)
+                                    while (true) {
+                                        try {
+                                            val reqStart = range.start + rangeReceived
+                                            val req = Request.Builder()
+                                                .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
+                                                .header("Range", "bytes=$reqStart-${range.end}")
+                                                .get()
+                                                .build()
+                                            httpClient.newCall(req).execute().use { resp ->
+                                                if (resp.code != 206) {
+                                                    throw IllegalStateException("Peer does not support parallel range (HTTP ${resp.code})")
+                                                }
+                                                val input = resp.body.byteStream()
+                                                while (isActive && rangeReceived < range.length) {
+                                                    val maxRead = minOf(buf.size.toLong(), range.length - rangeReceived).toInt()
+                                                    val read = input.read(buf, 0, maxRead)
+                                                    if (read == -1) break
+                                                    var writePos = range.start + rangeReceived
+                                                    val bb = ByteBuffer.wrap(buf, 0, read)
+                                                    while (bb.hasRemaining()) {
+                                                        val written = channel.write(bb, writePos)
+                                                        if (written <= 0) throw java.io.IOException("Channel write failed")
+                                                        writePos += written
+                                                    }
+                                                    rangeReceived += read
+                                                    reportReceived(read)
+                                                }
+                                            }
+                                            if (!isActive) throw IllegalStateException("Download cancelled")
+                                            if (rangeReceived < range.length) {
+                                                throw java.io.IOException("Incomplete range ($rangeReceived/${range.length})")
+                                            }
+                                            break
+                                        } catch (ioe: java.io.IOException) {
+                                            if (!isActive || attempt >= maxRetries) throw ioe
+                                            attempt++
+                                            kotlinx.coroutines.delay(500L * attempt)
                                         }
                                     }
                                 }
-                                if (!isActive) {
-                                    throw IllegalStateException("Download cancelled")
-                                }
-                                if (file.sizeBytes > 0L && fileReceived < file.sizeBytes) {
-                                    throw java.io.IOException("Incomplete stream ($fileReceived/${file.sizeBytes})")
-                                }
-                                break
-                            } catch (ioe: java.io.IOException) {
-                                if (!isActive || attempt >= maxRetries || file.sizeBytes <= 0L) {
-                                    throw ioe
-                                }
-                                attempt++
-                                out.flush()
-                                kotlinx.coroutines.delay(600L * attempt)
-                            }
+                            }.awaitAll()
                         }
-                        out.flush()
+                    } else {
+                        val rawOut = target.fallbackStream
+                            ?: channel?.let { Channels.newOutputStream(it) }
+                            ?: throw IllegalStateException("No writable output for ${file.name}")
+                        var fileReceived = 0L
+                        val buf = ByteArray(512 * 1024)
+                        BufferedOutputStream(rawOut, 512 * 1024).use { out ->
+                            var attempt = 0
+                            val maxRetries = 3
+                            while (true) {
+                                try {
+                                    val reqBuilder = Request.Builder()
+                                        .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
+                                        .get()
+                                    if (fileReceived > 0L) {
+                                        reqBuilder.header("Range", "bytes=$fileReceived-")
+                                    }
+                                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                        if (fileReceived > 0L && resp.code != 206) {
+                                            throw IllegalStateException("Peer does not support resume (HTTP ${resp.code})")
+                                        }
+                                        if (!resp.isSuccessful) {
+                                            throw IllegalStateException("HTTP ${resp.code} downloading ${file.name}")
+                                        }
+                                        val input = resp.body.byteStream()
+                                        while (isActive) {
+                                            val read = input.read(buf)
+                                            if (read == -1) break
+                                            out.write(buf, 0, read)
+                                            fileReceived += read
+                                            reportReceived(read)
+                                        }
+                                    }
+                                    if (!isActive) {
+                                        throw IllegalStateException("Download cancelled")
+                                    }
+                                    if (file.sizeBytes > 0L && fileReceived < file.sizeBytes) {
+                                        throw java.io.IOException("Incomplete stream ($fileReceived/${file.sizeBytes})")
+                                    }
+                                    break
+                                } catch (ioe: java.io.IOException) {
+                                    if (!isActive || attempt >= maxRetries || file.sizeBytes <= 0L) {
+                                        throw ioe
+                                    }
+                                    attempt++
+                                    out.flush()
+                                    kotlinx.coroutines.delay(500L * attempt)
+                                }
+                            }
+                            out.flush()
+                        }
                     }
+                    target.closeStreams()
                     target.finalize()
                     savedUris.add(target.uri)
                 } catch (e: Exception) {
@@ -746,8 +885,9 @@ class LocalPortalServer(
                 }
             }
 
+            val finalBytes = totalReceived.get()
             val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
-            val avgSpeed = (totalReceived * 1000L) / elapsed
+            val avgSpeed = (finalBytes * 1000L) / elapsed
             Result.success(savedUris to avgSpeed)
         } catch (e: Exception) {
             Result.failure(e)
@@ -759,7 +899,8 @@ class LocalPortalServer(
         status: String,
         contentType: String,
         contentLength: Long,
-        extraHeaders: String = ""
+        extraHeaders: String = "",
+        keepAlive: Boolean = true
     ) {
         val header = buildString {
             append("HTTP/1.1 $status\r\n")
@@ -768,7 +909,7 @@ class LocalPortalServer(
                 append("Content-Length: $contentLength\r\n")
             }
             append("Access-Control-Allow-Origin: *\r\n")
-            append("Connection: close\r\n")
+            append(if (keepAlive && contentLength >= 0) "Connection: keep-alive\r\n" else "Connection: close\r\n")
             if (extraHeaders.isNotEmpty()) append(extraHeaders)
             append("\r\n")
         }

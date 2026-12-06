@@ -21,7 +21,35 @@ data class ParsedShareInput(
     val directUrls: List<String> = emptyList()
 )
 
+data class ByteRange(
+    val index: Int,
+    val start: Long,
+    val end: Long
+) {
+    val length: Long get() = (end - start) + 1L
+}
+
 object NetworkUtils {
+
+    fun computeParallelRanges(
+        totalBytes: Long,
+        minParallelBytes: Long = 2L * 1024L * 1024L
+    ): List<ByteRange> {
+        if (totalBytes <= 0L) return emptyList()
+        if (totalBytes < minParallelBytes) {
+            return listOf(ByteRange(index = 0, start = 0L, end = totalBytes - 1L))
+        }
+        val streamCount = if (totalBytes >= 32L * 1024L * 1024L) 6 else 4
+        val chunkSize = totalBytes / streamCount
+        val ranges = ArrayList<ByteRange>(streamCount)
+        var offset = 0L
+        for (i in 0 until streamCount) {
+            val end = if (i == streamCount - 1) totalBytes - 1L else (offset + chunkSize - 1L)
+            ranges.add(ByteRange(index = i, start = offset, end = end))
+            offset = end + 1L
+        }
+        return ranges
+    }
 
     /**
      * Optional built-in global zero-storage relay URL (deployed from `relay-server/`).

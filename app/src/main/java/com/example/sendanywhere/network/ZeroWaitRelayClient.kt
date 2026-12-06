@@ -13,39 +13,78 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class ZeroWaitRelayClient(
     private val context: Context,
     private val scope: CoroutineScope
 ) {
     private val client = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 16
+        })
+        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+
+    private val pipeClient = client.newBuilder()
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val pipeSupportCache = ConcurrentHashMap<String, Boolean>()
+    private val activePipeCalls = Collections.synchronizedSet(mutableSetOf<Call>())
+
+    @Volatile
+    private var activeRelayWsUrl: String = ""
 
     private var activeWebSocket: WebSocket? = null
     private var activeJob: Job? = null
     private val cancelled = AtomicBoolean(false)
     private val completedSuccessfully = AtomicBoolean(false)
+
+    private val parallelSentBytes = AtomicLong(0L)
+    private val parallelTickLock = Any()
+    @Volatile
+    private var parallelLastTickMs: Long = 0L
+    private var parallelBytesSinceTick: Long = 0L
 
     private sealed interface WsFrame {
         data class Text(val value: String) : WsFrame
@@ -113,20 +152,49 @@ class ZeroWaitRelayClient(
         result
     }
 
-    fun prewarmRelay(relayUrl: String) {
-        val normalized = NetworkUtils.normalizeRelayWsUrl(relayUrl)
-        if (normalized.isBlank()) return
-        val httpUrl = when {
-            normalized.startsWith("wss://") -> "https://" + normalized.removePrefix("wss://") + "/health"
-            normalized.startsWith("ws://") -> "http://" + normalized.removePrefix("ws://") + "/health"
-            else -> return
+    private fun wsToHttpBase(wsUrl: String): String? {
+        val normalized = NetworkUtils.normalizeRelayWsUrl(wsUrl)
+        return when {
+            normalized.startsWith("wss://") -> "https://" + normalized.removePrefix("wss://")
+            normalized.startsWith("ws://") -> "http://" + normalized.removePrefix("ws://")
+            else -> null
         }
+    }
+
+    fun prewarmRelay(relayUrl: String) {
+        val httpBase = wsToHttpBase(relayUrl) ?: return
         scope.launch(Dispatchers.IO) {
             runCatching {
-                val req = Request.Builder().url(httpUrl).get().build()
-                client.newCall(req).execute().close()
+                val req = Request.Builder().url("$httpBase/health").get().build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body.string()
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        if (json != null) {
+                            pipeSupportCache[httpBase] = json.optBoolean("pipe", false)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    private suspend fun supportsRawHttpPipe(relayHttpBase: String): Boolean = withContext(Dispatchers.IO) {
+        if (pipeSupportCache[relayHttpBase] == true) return@withContext true
+        runCatching {
+            val probe = client.newBuilder()
+                .connectTimeout(1800, TimeUnit.MILLISECONDS)
+                .readTimeout(1800, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder().url("$relayHttpBase/health").get().build()
+            probe.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val json = JSONObject(resp.body.string())
+                val supported = json.optBoolean("pipe", false)
+                pipeSupportCache[relayHttpBase] = supported
+                supported
+            }
+        }.getOrDefault(false)
     }
 
     @Volatile
@@ -161,6 +229,7 @@ class ZeroWaitRelayClient(
         )
 
         val normalizedUrl = NetworkUtils.normalizeRelayWsUrl(relayUrl)
+        activeRelayWsUrl = normalizedUrl
         if (normalizedUrl.isBlank()) {
             onTransportModeResolved(RelayTransportMode.ON_DEVICE_LOOPBACK)
             return
@@ -243,6 +312,45 @@ class ZeroWaitRelayClient(
                             streamFilesOverWebSocket(webSocket, code, files, onProgress, onCompleted, onError)
                         }
                     }
+                    "ACCEPT_PARALLEL" -> {
+                        streamingStarted.set(true)
+                        parallelSentBytes.set(0L)
+                        synchronized(parallelTickLock) {
+                            parallelLastTickMs = System.currentTimeMillis()
+                            parallelBytesSinceTick = 0L
+                        }
+                        val plat = runCatching {
+                            DevicePlatform.valueOf(msg.optString("receiverPlatform", "ANDROID"))
+                        }.getOrDefault(DevicePlatform.ANDROID)
+                        onReceiverAccepted(plat)
+                    }
+                    "PULL_RANGE" -> {
+                        val fileIndex = msg.optInt("fileIndex", -1)
+                        val streamId = msg.optString("streamId", "")
+                        val start = msg.optLong("start", 0L)
+                        val end = msg.optLong("end", -1L)
+                        val httpBase = wsToHttpBase(activeRelayWsUrl)
+                        if (httpBase != null && fileIndex in files.indices && streamId.isNotBlank() && end >= start) {
+                            scope.launch(Dispatchers.IO) {
+                                pushFileRangeToPipe(
+                                    relayHttpBase = httpBase,
+                                    code = code,
+                                    fileIndex = fileIndex,
+                                    file = files[fileIndex],
+                                    streamId = streamId,
+                                    start = start,
+                                    end = end,
+                                    onProgress = onProgress
+                                )
+                            }
+                        }
+                    }
+                    "TRANSFER_DONE" -> {
+                        if (!completedSuccessfully.getAndSet(true)) {
+                            onProgress(files.sumOf { it.sizeBytes }, 0L)
+                            onCompleted()
+                        }
+                    }
                     "DECLINE" -> {
                         onError("Receiver declined the incoming transfer.")
                         cancelActive()
@@ -305,6 +413,105 @@ class ZeroWaitRelayClient(
         })
     }
 
+    private fun reportParallelSent(delta: Int, onProgress: (Long, Long) -> Unit) {
+        if (delta <= 0) return
+        val totalNow = parallelSentBytes.addAndGet(delta.toLong())
+        var emitSpeed: Long? = null
+        val now = System.currentTimeMillis()
+        synchronized(parallelTickLock) {
+            if (parallelLastTickMs == 0L) parallelLastTickMs = now
+            parallelBytesSinceTick += delta
+            val dt = now - parallelLastTickMs
+            if (dt >= 250L) {
+                emitSpeed = (parallelBytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                parallelLastTickMs = now
+                parallelBytesSinceTick = 0L
+            }
+        }
+        emitSpeed?.let { onProgress(totalNow, it) }
+    }
+
+    private fun pushFileRangeToPipe(
+        relayHttpBase: String,
+        code: String,
+        fileIndex: Int,
+        file: SelectedFileItem,
+        streamId: String,
+        start: Long,
+        end: Long,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        if (cancelled.get() || completedSuccessfully.get()) return
+        val length = (end - start) + 1L
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = length
+
+            override fun writeTo(sink: BufferedSink) {
+                val bufSize = 512 * 1024
+                val afd = runCatching { context.contentResolver.openAssetFileDescriptor(file.uri, "r") }.getOrNull()
+                if (afd != null) {
+                    val fis = FileInputStream(afd.fileDescriptor)
+                    try {
+                        val channel = fis.channel
+                        channel.position(afd.startOffset + start)
+                        val byteArray = ByteArray(bufSize)
+                        val bb = ByteBuffer.wrap(byteArray)
+                        var remaining = length
+                        while (remaining > 0 && !cancelled.get()) {
+                            bb.clear()
+                            if (remaining < bufSize) {
+                                bb.limit(remaining.toInt())
+                            }
+                            val read = channel.read(bb)
+                            if (read <= 0) break
+                            sink.write(byteArray, 0, read)
+                            remaining -= read
+                            reportParallelSent(read, onProgress)
+                        }
+                    } finally {
+                        runCatching { fis.close() }
+                        runCatching { afd.close() }
+                    }
+                } else {
+                    val stream = context.contentResolver.openInputStream(file.uri)
+                        ?: throw IllegalStateException("Unable to read ${file.name}")
+                    stream.use { input ->
+                        var toSkip = start
+                        while (toSkip > 0) {
+                            val skipped = input.skip(toSkip)
+                            if (skipped <= 0) break
+                            toSkip -= skipped
+                        }
+                        val buf = ByteArray(bufSize)
+                        var remaining = length
+                        while (remaining > 0 && !cancelled.get()) {
+                            val maxRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val read = input.read(buf, 0, maxRead)
+                            if (read == -1) break
+                            sink.write(buf, 0, read)
+                            remaining -= read
+                            reportParallelSent(read, onProgress)
+                        }
+                    }
+                }
+            }
+        }
+
+        val req = Request.Builder()
+            .url("$relayHttpBase/pipe/$code/$fileIndex/$streamId")
+            .put(body)
+            .build()
+        val call = pipeClient.newCall(req)
+        activePipeCalls.add(call)
+        try {
+            call.execute().use { /* pipe completed or dropped; receiver handles per-range retries */ }
+        } catch (_: Exception) {
+        } finally {
+            activePipeCalls.remove(call)
+        }
+    }
+
     fun updateDirectUrls(code: String, directUrls: List<String>) {
         val current = lastOfferPayload ?: return
         if (current.optString("code") != code) return
@@ -327,7 +534,7 @@ class ZeroWaitRelayClient(
             var totalSent = 0L
             var lastTick = System.currentTimeMillis()
             var bytesSinceTick = 0L
-            val buf = ByteArray(256 * 1024)
+            val buf = ByteArray(512 * 1024)
 
             for ((idx, file) in files.withIndex()) {
                 if (cancelled.get()) return
@@ -347,7 +554,7 @@ class ZeroWaitRelayClient(
                     while (!cancelled.get()) {
                         val read = input.read(buf)
                         if (read == -1) break
-                        while (ws.queueSize() > 8L * 1024L * 1024L && !cancelled.get()) {
+                        while (ws.queueSize() > 12L * 1024L * 1024L && !cancelled.get()) {
                             delay(4L)
                         }
                         if (cancelled.get()) return
@@ -408,6 +615,7 @@ class ZeroWaitRelayClient(
         }
 
         val normalizedUrl = NetworkUtils.normalizeRelayWsUrl(relayUrl)
+        activeRelayWsUrl = normalizedUrl
         if (normalizedUrl.isBlank()) {
             return@withContext Result.failure(
                 IllegalStateException(
@@ -527,6 +735,21 @@ class ZeroWaitRelayClient(
         val ws = activeWebSocket ?: return@withContext Result.failure(IllegalStateException("Relay socket closed"))
         val channel = receiverFrameChannel ?: return@withContext Result.failure(IllegalStateException("No receiver channel"))
 
+        val relayHttpBase = wsToHttpBase(activeRelayWsUrl)
+        if (relayHttpBase != null &&
+            offer.files.isNotEmpty() &&
+            offer.files.all { it.sizeBytes > 0L } &&
+            supportsRawHttpPipe(relayHttpBase)
+        ) {
+            return@withContext acceptAndStreamParallelPipe(
+                ws = ws,
+                channel = channel,
+                relayHttpBase = relayHttpBase,
+                offer = offer,
+                onProgress = onProgress
+            )
+        }
+
         val savedUris = mutableListOf<Uri>()
         var currentTarget: FileStorageHelper.DownloadTarget? = null
         var currentBufferedOut: BufferedOutputStream? = null
@@ -604,6 +827,232 @@ class ZeroWaitRelayClient(
         } catch (e: Exception) {
             runCatching { currentBufferedOut?.close() }
             currentTarget?.abort()
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun acceptAndStreamParallelPipe(
+        ws: WebSocket,
+        channel: Channel<WsFrame>,
+        relayHttpBase: String,
+        offer: IncomingTransferOffer,
+        onProgress: (Long, Long) -> Unit
+    ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
+        val savedUris = mutableListOf<Uri>()
+        val totalReceived = AtomicLong(0L)
+        val startedAt = System.currentTimeMillis()
+        val progressLock = Any()
+        var lastTick = startedAt
+        var bytesSinceTick = 0L
+
+        fun reportProgress(delta: Int) {
+            if (delta <= 0) return
+            val totalNow = totalReceived.addAndGet(delta.toLong())
+            var emitSpeed: Long? = null
+            val now = System.currentTimeMillis()
+            synchronized(progressLock) {
+                bytesSinceTick += delta
+                val dt = now - lastTick
+                if (dt >= 250L) {
+                    emitSpeed = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                    lastTick = now
+                    bytesSinceTick = 0L
+                }
+            }
+            emitSpeed?.let { onProgress(totalNow, it) }
+        }
+
+        val remoteFailure = AtomicReference<String?>(null)
+        val watcherJob = launch {
+            try {
+                while (isActive && !cancelled.get()) {
+                    when (val frame = channel.receive()) {
+                        is WsFrame.Text -> {
+                            val json = runCatching { JSONObject(frame.value) }.getOrNull() ?: continue
+                            if (json.optString("type") == "ERROR") {
+                                remoteFailure.compareAndSet(null, json.optString("message", "Sender disconnected"))
+                                break
+                            }
+                        }
+                        is WsFrame.Failure -> {
+                            remoteFailure.compareAndSet(null, frame.error)
+                            break
+                        }
+                        WsFrame.Closed -> {
+                            remoteFailure.compareAndSet(null, "Relay connection closed")
+                            break
+                        }
+                        is WsFrame.Binary -> Unit
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return@withContext try {
+            ws.send(JSONObject().apply {
+                put("type", "ACCEPT_PARALLEL")
+                put("code", offer.code)
+                put("receiverPlatform", DevicePlatform.ANDROID.name)
+            }.toString())
+
+            for (file in offer.files) {
+                if (cancelled.get()) throw IllegalStateException("Cancelled")
+                val ranges = NetworkUtils.computeParallelRanges(file.sizeBytes)
+                val target = FileStorageHelper.openParallelDownloadTarget(context, file.name, file.mimeType)
+                try {
+                    val fileChannel = target.channel
+                    if (fileChannel != null && ranges.size > 1) {
+                        coroutineScope {
+                            ranges.map { range ->
+                                async(Dispatchers.IO) {
+                                    var rangeReceived = 0L
+                                    var attempt = 0
+                                    val maxRetries = 3
+                                    val buf = ByteArray(256 * 1024)
+                                    while (true) {
+                                        remoteFailure.get()?.let { throw IllegalStateException(it) }
+                                        val reqStart = range.start + rangeReceived
+                                        val streamId = "${file.index}_${range.index}_${attempt}_${System.nanoTime()}"
+                                        ws.send(JSONObject().apply {
+                                            put("type", "PULL_RANGE")
+                                            put("code", offer.code)
+                                            put("fileIndex", file.index)
+                                            put("streamId", streamId)
+                                            put("start", reqStart)
+                                            put("end", range.end)
+                                        }.toString())
+
+                                        val req = Request.Builder()
+                                            .url("$relayHttpBase/pipe/${offer.code}/${file.index}/$streamId")
+                                            .get()
+                                            .build()
+                                        val call = pipeClient.newCall(req)
+                                        activePipeCalls.add(call)
+                                        try {
+                                            call.execute().use { resp ->
+                                                if (!resp.isSuccessful) {
+                                                    throw java.io.IOException("Pipe HTTP ${resp.code}")
+                                                }
+                                                val input = resp.body.byteStream()
+                                                while (isActive && !cancelled.get() && rangeReceived < range.length) {
+                                                    val maxRead = minOf(buf.size.toLong(), range.length - rangeReceived).toInt()
+                                                    val read = input.read(buf, 0, maxRead)
+                                                    if (read == -1) break
+                                                    var writePos = range.start + rangeReceived
+                                                    val bb = ByteBuffer.wrap(buf, 0, read)
+                                                    while (bb.hasRemaining()) {
+                                                        val written = fileChannel.write(bb, writePos)
+                                                        if (written <= 0) throw java.io.IOException("Channel write failed")
+                                                        writePos += written
+                                                    }
+                                                    rangeReceived += read
+                                                    reportProgress(read)
+                                                }
+                                            }
+                                            if (cancelled.get() || !isActive) {
+                                                throw IllegalStateException("Cancelled")
+                                            }
+                                            if (rangeReceived < range.length) {
+                                                throw java.io.IOException("Incomplete pipe range ($rangeReceived/${range.length})")
+                                            }
+                                            break
+                                        } catch (ioe: java.io.IOException) {
+                                            if (cancelled.get() || !isActive || attempt >= maxRetries || remoteFailure.get() != null) {
+                                                throw ioe
+                                            }
+                                            attempt++
+                                            delay(450L * attempt)
+                                        } finally {
+                                            activePipeCalls.remove(call)
+                                        }
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    } else {
+                        val rawOut = target.fallbackStream
+                            ?: fileChannel?.let { Channels.newOutputStream(it) }
+                            ?: throw IllegalStateException("No writable output for ${file.name}")
+                        var fileReceived = 0L
+                        val buf = ByteArray(512 * 1024)
+                        BufferedOutputStream(rawOut, 512 * 1024).use { out ->
+                            var attempt = 0
+                            val maxRetries = 3
+                            while (true) {
+                                remoteFailure.get()?.let { throw IllegalStateException(it) }
+                                val streamId = "${file.index}_0_${attempt}_${System.nanoTime()}"
+                                ws.send(JSONObject().apply {
+                                    put("type", "PULL_RANGE")
+                                    put("code", offer.code)
+                                    put("fileIndex", file.index)
+                                    put("streamId", streamId)
+                                    put("start", fileReceived)
+                                    put("end", file.sizeBytes - 1L)
+                                }.toString())
+                                val req = Request.Builder()
+                                    .url("$relayHttpBase/pipe/${offer.code}/${file.index}/$streamId")
+                                    .get()
+                                    .build()
+                                val call = pipeClient.newCall(req)
+                                activePipeCalls.add(call)
+                                try {
+                                    call.execute().use { resp ->
+                                        if (!resp.isSuccessful) {
+                                            throw java.io.IOException("Pipe HTTP ${resp.code}")
+                                        }
+                                        val input = resp.body.byteStream()
+                                        while (isActive && !cancelled.get() && fileReceived < file.sizeBytes) {
+                                            val maxRead = minOf(buf.size.toLong(), file.sizeBytes - fileReceived).toInt()
+                                            val read = input.read(buf, 0, maxRead)
+                                            if (read == -1) break
+                                            out.write(buf, 0, read)
+                                            fileReceived += read
+                                            reportProgress(read)
+                                        }
+                                    }
+                                    if (cancelled.get() || !isActive) {
+                                        throw IllegalStateException("Cancelled")
+                                    }
+                                    if (fileReceived < file.sizeBytes) {
+                                        throw java.io.IOException("Incomplete pipe file ($fileReceived/${file.sizeBytes})")
+                                    }
+                                    break
+                                } catch (ioe: java.io.IOException) {
+                                    if (cancelled.get() || !isActive || attempt >= maxRetries || remoteFailure.get() != null) {
+                                        throw ioe
+                                    }
+                                    attempt++
+                                    out.flush()
+                                    delay(450L * attempt)
+                                } finally {
+                                    activePipeCalls.remove(call)
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                    target.closeStreams()
+                    target.finalize()
+                    savedUris.add(target.uri)
+                } catch (e: Exception) {
+                    target.abort()
+                    throw e
+                }
+            }
+
+            watcherJob.cancel()
+            ws.send(JSONObject().apply {
+                put("type", "TRANSFER_DONE")
+                put("code", offer.code)
+            }.toString())
+            val finalBytes = totalReceived.get()
+            val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L)
+            val avgSpeed = (finalBytes * 1000L) / elapsed
+            onProgress(finalBytes, avgSpeed)
+            Result.success(savedUris to avgSpeed)
+        } catch (e: Exception) {
+            watcherJob.cancel()
             Result.failure(e)
         }
     }
@@ -686,6 +1135,10 @@ class ZeroWaitRelayClient(
 
     fun cancelActive() {
         cancelled.set(true)
+        synchronized(activePipeCalls) {
+            activePipeCalls.forEach { runCatching { it.cancel() } }
+            activePipeCalls.clear()
+        }
         activeJob?.cancel()
         activeJob = null
         receiverFrameChannel?.close()

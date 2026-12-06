@@ -156,4 +156,34 @@ class TransferUtilsTest {
         assertEquals(54321, parsed?.publicPort)
         assertEquals(8765, parsed?.localPort)
     }
+
+    @Test
+    fun computeParallelRanges_covers100PercentContiguouslyWithoutGapsOrOverlap() {
+        assertTrue(NetworkUtils.computeParallelRanges(0L).isEmpty())
+
+        val small = NetworkUtils.computeParallelRanges(1024L * 1024L)
+        assertEquals(1, small.size)
+        assertEquals(0L, small[0].start)
+        assertEquals(1024L * 1024L - 1L, small[0].end)
+
+        val mediumSize = 10L * 1024L * 1024L + 777L
+        val medium = NetworkUtils.computeParallelRanges(mediumSize)
+        assertEquals(4, medium.size)
+        assertEquals(0L, medium.first().start)
+        assertEquals(mediumSize - 1L, medium.last().end)
+        assertEquals(mediumSize, medium.sumOf { it.length })
+        for (i in 1 until medium.size) {
+            assertEquals(medium[i - 1].end + 1L, medium[i].start)
+        }
+
+        val largeSize = 128L * 1024L * 1024L + 12345L
+        val large = NetworkUtils.computeParallelRanges(largeSize)
+        assertEquals(6, large.size)
+        assertEquals(0L, large.first().start)
+        assertEquals(largeSize - 1L, large.last().end)
+        assertEquals(largeSize, large.sumOf { it.length })
+        for (i in 1 until large.size) {
+            assertEquals(large[i - 1].end + 1L, large[i].start)
+        }
+    }
 }
