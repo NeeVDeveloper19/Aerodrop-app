@@ -27,7 +27,9 @@ import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Share
@@ -87,6 +89,9 @@ fun SendScreen(
     onRefreshNearby: () -> Unit,
     onInspectPeer: (NearbyPeer) -> Unit,
     onOpenRelaySetup: () -> Unit,
+    onOpenNfcSheet: () -> Unit = {},
+    onOpenTextNoteSheet: () -> Unit = {},
+    onEnableWifiDirect: () -> Unit = {},
     onCopiedToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -248,6 +253,9 @@ fun SendScreen(
                                         ShareViaWhatsAppPill(
                                             onClick = { shareViaWhatsApp(context, buildShareMessage()) }
                                         )
+                                        ShareViaNfcPill(
+                                            onClick = onOpenNfcSheet
+                                        )
                                         ShareViaSystemPill(
                                             onClick = {
                                                 val intent = Intent(Intent.ACTION_SEND).apply {
@@ -295,11 +303,15 @@ fun SendScreen(
                                         )
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
                                             ShareViaWhatsAppPill(
                                                 modifier = Modifier.weight(1f),
                                                 onClick = { shareViaWhatsApp(context, buildShareMessage()) }
+                                            )
+                                            ShareViaNfcPill(
+                                                modifier = Modifier.weight(1f),
+                                                onClick = onOpenNfcSheet
                                             )
                                             ShareViaSystemPill(
                                                 modifier = Modifier.weight(1f),
@@ -449,6 +461,87 @@ fun SendScreen(
                                 Text(
                                     text = "Any File / ZIP",
                                     style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        LiquidLensBox(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            tier = LiquidGlassTier.SUBTLE_INSET,
+                            cornerRadius = 999.dp,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenTextNoteSheet()
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(vertical = 10.dp, horizontal = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.EditNote,
+                                    contentDescription = null,
+                                    tint = EmeraldMint,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Text / Clipboard",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        LiquidLensBox(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            tier = LiquidGlassTier.SUBTLE_INSET,
+                            cornerRadius = 999.dp,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenNfcSheet()
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(vertical = 10.dp, horizontal = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Nfc,
+                                    contentDescription = null,
+                                    tint = CyberCyan,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "NFC Tap & Tag",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = MaterialTheme.colorScheme.onBackground,
                                     maxLines = 1,
                                     softWrap = false,
@@ -709,6 +802,8 @@ fun SendScreen(
                     peers = uiState.nearbyPeers,
                     isReceiveScreen = false,
                     hasSelectedFiles = uiState.selectedFiles.isNotEmpty(),
+                    isWifiDirectActive = uiState.isWifiDirectGroupActive,
+                    onEnableWifiDirect = onEnableWifiDirect,
                     onPeerClick = onInspectPeer,
                     onRefresh = onRefreshNearby
                 )
@@ -816,6 +911,46 @@ private fun ShareViaWhatsAppPill(
             Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = "WhatsApp",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShareViaNfcPill(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LiquidLensBox(
+        modifier = modifier,
+        tier = LiquidGlassTier.ELEVATED_CONTROL,
+        cornerRadius = 999.dp,
+        tintColor = CyberCyan,
+        tintAlpha = 0.24f,
+        highlightBorder = true,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Nfc,
+                contentDescription = "NFC Tap & Share",
+                tint = CyberCyan,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "NFC",
                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onBackground,
                 maxLines = 1,

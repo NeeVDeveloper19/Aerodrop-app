@@ -52,9 +52,20 @@ class TransferForegroundService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                return START_STICKY
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep active transfers alive in background even when the user swipes AeroDrop out of Recents.
+        if (!AeroDropTransferEngine.hasLiveSession()) {
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

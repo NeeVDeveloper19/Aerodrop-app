@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.PhoneIphone
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -58,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -71,12 +73,14 @@ import androidx.compose.ui.unit.sp
 import com.example.sendanywhere.model.NearbyPeer
 import com.example.sendanywhere.model.ShareMode
 import com.example.sendanywhere.network.NetworkUtils
+import com.example.sendanywhere.nfc.NfcShareManager
 import com.example.sendanywhere.ui.components.ActiveTransferProgressCard
 import com.example.sendanywhere.ui.components.GlassBentoCard
 import com.example.sendanywhere.ui.components.LiquidGlassTier
 import com.example.sendanywhere.ui.components.LiquidLensBox
 import com.example.sendanywhere.ui.components.ModeSegmentedPill
 import com.example.sendanywhere.ui.components.RadarScannerCard
+import com.example.sendanywhere.ui.theme.CoralRose
 import com.example.sendanywhere.ui.theme.CyberCyan
 import com.example.sendanywhere.ui.theme.EmeraldMint
 import com.example.sendanywhere.ui.theme.LiquidBlue
@@ -94,8 +98,10 @@ fun ReceiveScreen(
     onRefreshNearby: () -> Unit,
     onInspectPeer: (NearbyPeer) -> Unit,
     onOpenReceivedFile: () -> Unit,
+    onEnableWifiDirect: () -> Unit = {},
     onCopiedToast: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val focusRequester = remember { FocusRequester() }
@@ -121,6 +127,46 @@ fun ReceiveScreen(
                 selectedMode = uiState.shareMode,
                 onSelectMode = onSelectMode
             )
+        }
+
+        if (uiState.nfcAvailability.hasHardware) {
+            item(key = "receive_nfc_ready_pill", contentType = "nfc_ready_pill") {
+                val nfcEnabled = uiState.nfcAvailability.isEnabled
+                LiquidLensBox(
+                    modifier = Modifier.fillMaxWidth(),
+                    tier = LiquidGlassTier.SUBTLE_INSET,
+                    cornerRadius = 18.dp,
+                    tintColor = if (nfcEnabled) EmeraldMint else CoralRose,
+                    tintAlpha = 0.14f,
+                    onClick = if (!nfcEnabled) {
+                        { NfcShareManager.openNfcSettings(context) }
+                    } else null
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Nfc,
+                            contentDescription = null,
+                            tint = if (nfcEnabled) EmeraldMint else CoralRose,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = if (nfcEnabled) {
+                                "NFC Tap Ready • Hold sender phone or tag back-to-back to auto-receive"
+                            } else {
+                                "NFC is Off • Tap to turn on Touch & Receive"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (nfcEnabled) EmeraldMint else CoralRose
+                        )
+                    }
+                }
+            }
         }
 
         if (receiveSession != null) {
@@ -508,6 +554,8 @@ fun ReceiveScreen(
                 peers = uiState.nearbyPeers,
                 isReceiveScreen = true,
                 isActive = isTabActive,
+                isWifiDirectActive = uiState.isWifiDirectGroupActive,
+                onEnableWifiDirect = onEnableWifiDirect,
                 onPeerClick = onInspectPeer,
                 onRefresh = onRefreshNearby
             )

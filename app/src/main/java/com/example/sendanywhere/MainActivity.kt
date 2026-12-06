@@ -50,14 +50,20 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.sendanywhere.model.NearbyPeer
 import com.example.sendanywhere.model.ShareMode
+import com.example.sendanywhere.nfc.NfcShareManager
 import com.example.sendanywhere.service.TransferNotificationManager
 import com.example.sendanywhere.ui.components.CrossPlatformAndSettingsSheet
 import com.example.sendanywhere.ui.components.FloatingBottomNav
 import com.example.sendanywhere.ui.components.IncomingOfferBottomSheet
 import com.example.sendanywhere.ui.components.LiquidGlassRootHost
+import com.example.sendanywhere.ui.components.NfcTapAndWriteSheet
+import com.example.sendanywhere.ui.components.TextNoteBeamSheet
 import com.example.sendanywhere.ui.components.TopBrandBar
 import com.example.sendanywhere.ui.screens.HistoryScreen
 import com.example.sendanywhere.ui.screens.ReceiveScreen
@@ -124,6 +130,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val nfcUri = NfcShareManager.extractUriFromIntent(activeIntent)
+                if (!nfcUri.isNullOrBlank() && !activeIntent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) {
+                    activeIntent.putExtra(EXTRA_INTENT_CONSUMED, true)
+                    viewModel.handleIncomingShareLink(nfcUri)
+                }
+
                 val dataUri = activeIntent.dataString
                 if (!dataUri.isNullOrBlank() &&
                     activeIntent.action == Intent.ACTION_VIEW &&
@@ -131,6 +143,39 @@ class MainActivity : ComponentActivity() {
                 ) {
                     activeIntent.putExtra(EXTRA_INTENT_CONSUMED, true)
                     viewModel.handleIncomingShareLink(dataUri)
+                }
+            }
+
+            // Reader mode active ONLY when writing a physical NFC tag or when user is on Receive tab.
+            // On Send/Activity tabs without writer sheet, ReaderMode stays OFF so AeroDropHceService
+            // emulates a Type 4 NDEF Tag cleanly for phone-to-phone Tap & Share!
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner, selectedTab, uiState.showNfcSheet) {
+                fun syncReaderMode() {
+                    val shouldRead = uiState.showNfcSheet || selectedTab == MainTab.RECEIVE
+                    if (shouldRead) {
+                        NfcShareManager.enableReaderMode(this@MainActivity) { tag ->
+                            viewModel.handleNfcTagInForeground(tag)
+                        }
+                    } else {
+                        NfcShareManager.disableReaderMode(this@MainActivity)
+                    }
+                }
+                syncReaderMode()
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_RESUME -> {
+                            viewModel.refreshNfcAvailability()
+                            syncReaderMode()
+                        }
+                        Lifecycle.Event.ON_PAUSE -> NfcShareManager.disableReaderMode(this@MainActivity)
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                    NfcShareManager.disableReaderMode(this@MainActivity)
                 }
             }
 
@@ -163,6 +208,11 @@ class MainActivity : ComponentActivity() {
                         add(Manifest.permission.POST_NOTIFICATIONS)
                     } else {
                         add(Manifest.permission.ACCESS_FINE_LOCATION)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        add(Manifest.permission.BLUETOOTH_SCAN)
+                        add(Manifest.permission.BLUETOOTH_ADVERTISE)
+                        add(Manifest.permission.BLUETOOTH_CONNECT)
                     }
                     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
                         add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -246,6 +296,9 @@ class MainActivity : ComponentActivity() {
                     },
                     onCopiedToast = { msg -> localToast = msg },
                     onOpenCrossPlatformSheet = { viewModel.toggleCrossPlatformSheet(show = true) },
+                    onOpenNfcSheet = { viewModel.toggleNfcSheet(show = true) },
+                    onOpenTextNoteSheet = { viewModel.toggleTextNoteSheet(show = true) },
+                    onEnableWifiDirect = viewModel::enableRouterFreeWifiDirectBoost,
                     onClearHistory = viewModel::clearHistory
                 )
 
@@ -254,6 +307,34 @@ class MainActivity : ComponentActivity() {
                         offer = offer,
                         onAccept = viewModel::acceptPendingOffer,
                         onDecline = viewModel::declinePendingOffer
+                    )
+                }
+
+                if (uiState.showNfcSheet) {
+                    val activeSend = uiState.activeSession?.takeIf { it.isSender }
+                    NfcTapAndWriteSheet(
+                        nfcAvailability = uiState.nfcAvailability,
+                        hasActiveSendSession = activeSend != null,
+                        activeCode = activeSend?.code6Digit,
+                        isWifiDirectActive = uiState.isWifiDirectGroupActive,
+                        nfcWriteModeReusable = uiState.nfcWriteModeReusable,
+                        nfcWriteStatus = uiState.nfcWriteStatus,
+                        onSetWriteModeReusable = viewModel::setNfcWriteModeReusable,
+                        onEnableWifiDirect = viewModel::enableRouterFreeWifiDirectBoost,
+                        onDismiss = { viewModel.toggleNfcSheet(show = false) }
+                    )
+                }
+
+                if (uiState.showTextNoteSheet) {
+                    TextNoteBeamSheet(
+                        onSendTextNote = { title, body ->
+                            viewModel.createAndAddTextNote(
+                                text = body,
+                                title = title.takeIf { it.isNotBlank() },
+                                startImmediately = true
+                            )
+                        },
+                        onDismiss = { viewModel.toggleTextNoteSheet(show = false) }
                     )
                 }
 
@@ -341,6 +422,9 @@ fun SendAnywhereAppShell(
     onOpenLatestReceived: () -> Unit,
     onCopiedToast: (String) -> Unit,
     onOpenCrossPlatformSheet: () -> Unit,
+    onOpenNfcSheet: () -> Unit = {},
+    onOpenTextNoteSheet: () -> Unit = {},
+    onEnableWifiDirect: () -> Unit = {},
     onClearHistory: () -> Unit = {}
 ) {
     val density = LocalDensity.current
@@ -414,6 +498,9 @@ fun SendAnywhereAppShell(
                                     onRefreshNearby = onRefreshNearby,
                                     onInspectPeer = onSendToPeer,
                                     onOpenRelaySetup = onOpenCrossPlatformSheet,
+                                    onOpenNfcSheet = onOpenNfcSheet,
+                                    onOpenTextNoteSheet = onOpenTextNoteSheet,
+                                    onEnableWifiDirect = onEnableWifiDirect,
                                     onCopiedToast = onCopiedToast
                                 )
                                 MainTab.RECEIVE -> ReceiveScreen(
@@ -427,6 +514,7 @@ fun SendAnywhereAppShell(
                                     onRefreshNearby = onRefreshNearby,
                                     onInspectPeer = onInspectPeer,
                                     onOpenReceivedFile = onOpenLatestReceived,
+                                    onEnableWifiDirect = onEnableWifiDirect,
                                     onCopiedToast = onCopiedToast
                                 )
                                 MainTab.HISTORY -> HistoryScreen(

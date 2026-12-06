@@ -1,5 +1,6 @@
 package com.example.sendanywhere.utils
 
+import android.content.Intent
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -19,9 +20,42 @@ import java.util.UUID
 
 object FileStorageHelper {
 
+    fun createTextNoteItem(context: Context, text: String, title: String? = null): SelectedFileItem? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return null
+        return runCatching {
+            val dir = File(context.cacheDir, "shared_notes").apply { mkdirs() }
+            val safeTitle = title?.trim()
+                ?.replace(Regex("[^A-Za-z0-9_\\- ]"), "")
+                ?.trim()
+                ?.replace(' ', '_')
+                ?.take(28)
+                ?.takeIf { it.isNotBlank() }
+                ?: "AeroDrop_Note_${System.currentTimeMillis() % 100000}"
+            val fileName = if (safeTitle.endsWith(".txt", ignoreCase = true)) safeTitle else "$safeTitle.txt"
+            val file = File(dir, fileName)
+            file.writeText(clean, Charsets.UTF_8)
+            val uri = runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }.getOrElse {
+                Uri.fromFile(file)
+            }
+            SelectedFileItem(
+                id = UUID.randomUUID().toString(),
+                uri = uri,
+                name = fileName,
+                sizeBytes = file.length(),
+                mimeType = "text/plain"
+            )
+        }.getOrNull()
+    }
+
     fun resolveSelectedFiles(context: Context, uris: List<Uri>): List<SelectedFileItem> {
         val resolver = context.contentResolver
         return uris.mapNotNull { uri ->
+            runCatching {
+                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
             var name = "shared_file"
             var size = 0L
             try {

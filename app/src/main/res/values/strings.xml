@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">AeroDrop</string>
+    <string name="hce_service_desc">AeroDrop NFC Tap &amp; Share</string>
 </resources>

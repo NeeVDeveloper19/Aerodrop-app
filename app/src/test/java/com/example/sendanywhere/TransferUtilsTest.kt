@@ -243,4 +243,102 @@ class TransferUtilsTest {
         assertTrue(ex is IllegalStateException)
         assertTrue(ex !is java.io.IOException)
     }
+
+    @Test
+    fun smartShareLink_embedsAndParsesWifiDirectCredentials() {
+        val link = NetworkUtils.buildSmartShareLink(
+            code = "912345",
+            relayWebUrl = "https://determined-charisma-production.up.railway.app/?code=912345",
+            directUrls = listOf("http://192.168.49.1:8765"),
+            wifiDirectSsid = "DIRECT-Aero-5G",
+            wifiDirectPass = "pass1234"
+        )
+        val autoLink = NetworkUtils.appendAutoAcceptParam(link)
+        val parsed = NetworkUtils.parseShareInput(autoLink)
+        assertEquals("912345", parsed.code)
+        assertEquals("DIRECT-Aero-5G", parsed.wifiDirectSsid)
+        assertEquals("pass1234", parsed.wifiDirectPass)
+        assertTrue(parsed.autoAccept)
+        assertEquals("wss://determined-charisma-production.up.railway.app", parsed.relayWsUrl)
+    }
+
+    @Test
+    fun bleBeaconPayload_roundTripsNamePortCodeAndWifiDirectFlag() {
+        val encoded = com.example.sendanywhere.network.BleProximityManager.encodeBeaconPayload(
+            deviceName = "Pixel 9 Pro Max Ultra",
+            port = 8765,
+            activeCode = "654321",
+            hasWifiDirect = true
+        )
+        val decoded = com.example.sendanywhere.network.BleProximityManager.decodeBeaconPayload(encoded)
+        assertNotNull(decoded)
+        assertEquals(8765, decoded?.port)
+        assertEquals("654321", decoded?.activeCode)
+        assertTrue(decoded?.hasWifiDirect == true)
+        assertTrue(decoded?.deviceName?.startsWith("Pixel 9 Pro") == true)
+
+        val idleEncoded = com.example.sendanywhere.network.BleProximityManager.encodeBeaconPayload(
+            deviceName = "Galaxy S25",
+            port = 8766,
+            activeCode = null,
+            hasWifiDirect = false
+        )
+        val idleDecoded = com.example.sendanywhere.network.BleProximityManager.decodeBeaconPayload(idleEncoded)
+        assertNotNull(idleDecoded)
+        assertEquals("Galaxy S25", idleDecoded?.deviceName)
+        assertEquals(null, idleDecoded?.activeCode)
+        assertEquals(8766, idleDecoded?.port)
+        assertEquals(false, idleDecoded?.hasWifiDirect)
+    }
+
+    @Test
+    fun type4NdefTagEmulator_servesAidCcAndDynamicNdefUri() {
+        val shareUrl = "https://determined-charisma-production.up.railway.app/?code=778899&auto=1"
+        val emulator = com.example.sendanywhere.nfc.Type4NdefTagEmulator { shareUrl }
+
+        // 1. Unknown AID returns 6A 82
+        val badAid = emulator.processCommandApdu(
+            byteArrayOf(0x00, 0xA4.toByte(), 0x04, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04)
+        )
+        assertEquals(0x6A.toByte(), badAid[0])
+        assertEquals(0x82.toByte(), badAid[1])
+
+        // 2. Select NDEF Type 4 AID (D2760000850101)
+        val selectAidResp = emulator.processCommandApdu(
+            byteArrayOf(
+                0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+                0xD2.toByte(), 0x76, 0x00, 0x00, 0x85.toByte(), 0x01, 0x01, 0x00
+            )
+        )
+        assertEquals(2, selectAidResp.size)
+        assertEquals(0x90.toByte(), selectAidResp[0])
+        assertEquals(0x00.toByte(), selectAidResp[1])
+
+        // 3. Select CC File E103 & Read 15 bytes
+        val selectCc = emulator.processCommandApdu(
+            byteArrayOf(0x00, 0xA4.toByte(), 0x00, 0x0C, 0x02, 0xE1.toByte(), 0x03)
+        )
+        assertEquals(0x90.toByte(), selectCc[0])
+        val readCc = emulator.processCommandApdu(byteArrayOf(0x00, 0xB0.toByte(), 0x00, 0x00, 0x0F))
+        assertEquals(17, readCc.size)
+        assertEquals(0x20.toByte(), readCc[2]) // Type 4 v2.0
+
+        // 4. Select NDEF File E104 & Read NLEN + Record
+        val selectNdef = emulator.processCommandApdu(
+            byteArrayOf(0x00, 0xA4.toByte(), 0x00, 0x0C, 0x02, 0xE1.toByte(), 0x04)
+        )
+        assertEquals(0x90.toByte(), selectNdef[0])
+        val readLen = emulator.processCommandApdu(byteArrayOf(0x00, 0xB0.toByte(), 0x00, 0x00, 0x02))
+        val nlen = ((readLen[0].toInt() and 0xFF) shl 8) or (readLen[1].toInt() and 0xFF)
+        assertTrue(nlen > 10)
+
+        val readPayload = emulator.processCommandApdu(byteArrayOf(0x00, 0xB0.toByte(), 0x00, 0x02, nlen.toByte()))
+        assertEquals(nlen + 2, readPayload.size)
+        // Record header 0xD1, Type 'U' (0x55), URI prefix 0x04 ("https://")
+        assertEquals(0xD1.toByte(), readPayload[0])
+        assertEquals(0x55.toByte(), readPayload[3])
+        assertEquals(0x04.toByte(), readPayload[4])
+        val decodedRest = String(readPayload, 5, nlen - 5, Charsets.UTF_8)
+        assertEquals(shareUrl.removePrefix("https://"), decodedRest)
+    }
 }

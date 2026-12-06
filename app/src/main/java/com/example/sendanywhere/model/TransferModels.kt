@@ -49,6 +49,12 @@ data class RemoteFileDescriptor(
     val mimeType: String
 )
 
+enum class NearbyTransport(val badge: String) {
+    LAN_WIFI("Wi-Fi"),
+    WIFI_DIRECT("5GHz P2P"),
+    BLE_PROXIMITY("BLE Radar")
+}
+
 data class NearbyPeer(
     val id: String,
     val name: String,
@@ -57,7 +63,11 @@ data class NearbyPeer(
     val platform: DevicePlatform,
     val isOfferingFiles: Boolean = false,
     val activeCode: String? = null,
-    val signalStrength: Int = 92
+    val signalStrength: Int = 92,
+    val transport: NearbyTransport = NearbyTransport.LAN_WIFI,
+    val wifiDirectSsid: String? = null,
+    val wifiDirectPass: String? = null,
+    val deviceAddress: String? = null
 )
 
 data class IncomingTransferOffer(
@@ -70,7 +80,9 @@ data class IncomingTransferOffer(
     val mode: ShareMode,
     val sourceUrl: String? = null,
     val directUrls: List<String> = emptyList(),
-    val isWebUpload: Boolean = false
+    val isWebUpload: Boolean = false,
+    val wifiDirectSsid: String? = null,
+    val wifiDirectPass: String? = null
 )
 
 data class ActiveTransferSession(

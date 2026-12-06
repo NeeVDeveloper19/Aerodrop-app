@@ -19,7 +19,9 @@ data class ParsedShareInput(
     val relayWsUrl: String? = null,
     val directHttpUrl: String? = null,
     val directUrls: List<String> = emptyList(),
-    val autoAccept: Boolean = false
+    val autoAccept: Boolean = false,
+    val wifiDirectSsid: String? = null,
+    val wifiDirectPass: String? = null
 )
 
 data class ByteRange(
@@ -41,6 +43,7 @@ object NetworkUtils {
             return listOf(ByteRange(index = 0, start = 0L, end = totalBytes - 1L))
         }
         val streamCount = when {
+            totalBytes >= 512L * 1024L * 1024L -> 10
             totalBytes >= 128L * 1024L * 1024L -> 8
             totalBytes >= 32L * 1024L * 1024L -> 6
             else -> 4
@@ -175,18 +178,33 @@ object NetworkUtils {
     fun buildSmartShareLink(
         code: String,
         relayWebUrl: String?,
-        directUrls: List<String>
+        directUrls: List<String>,
+        wifiDirectSsid: String? = null,
+        wifiDirectPass: String? = null
     ): String {
-        if (!relayWebUrl.isNullOrBlank()) return relayWebUrl
-        val cleanDirects = directUrls.distinct().filter { it.isNotBlank() }
-        if (cleanDirects.size == 1 && !cleanDirects.first().contains("[")) {
-            return "${cleanDirects.first()}/?code=$code"
+        val base = when {
+            !relayWebUrl.isNullOrBlank() -> relayWebUrl
+            else -> {
+                val cleanDirects = directUrls.distinct().filter { it.isNotBlank() }
+                when {
+                    cleanDirects.size == 1 && !cleanDirects.first().contains("[") ->
+                        "${cleanDirects.first()}/?code=$code"
+                    cleanDirects.isNotEmpty() -> {
+                        val encoded = URLEncoder.encode(cleanDirects.joinToString(","), StandardCharsets.UTF_8.name())
+                        "aerodrop://code/$code?direct=$encoded"
+                    }
+                    else -> "aerodrop://code/$code"
+                }
+            }
         }
-        if (cleanDirects.isNotEmpty()) {
-            val encoded = URLEncoder.encode(cleanDirects.joinToString(","), StandardCharsets.UTF_8.name())
-            return "aerodrop://code/$code?direct=$encoded"
+        return if (!wifiDirectSsid.isNullOrBlank() && !wifiDirectPass.isNullOrBlank()) {
+            val sep = if ('?' in base) '&' else '?'
+            val ssidEnc = URLEncoder.encode(wifiDirectSsid, StandardCharsets.UTF_8.name())
+            val passEnc = URLEncoder.encode(wifiDirectPass, StandardCharsets.UTF_8.name())
+            "${base}${sep}wdSsid=$ssidEnc&wdPass=$passEnc"
+        } else {
+            base
         }
-        return "aerodrop://code/$code"
     }
 
     fun isWifiConnected(context: Context): Boolean {
@@ -285,6 +303,8 @@ object NetworkUtils {
 
                 val autoAccept = queryParams["auto"] == "1" ||
                     queryParams["auto"].equals("true", ignoreCase = true)
+                val wdSsid = queryParams["wdSsid"]?.takeIf { it.isNotBlank() }
+                val wdPass = queryParams["wdPass"]?.takeIf { it.isNotBlank() }
 
                 val directList = queryParams["direct"]
                     ?.split(',')
@@ -299,7 +319,9 @@ object NetworkUtils {
                         relayWsUrl = relayParam?.let { normalizeRelayWsUrl(it) },
                         directHttpUrl = directList.firstOrNull(),
                         directUrls = directList,
-                        autoAccept = autoAccept
+                        autoAccept = autoAccept,
+                        wifiDirectSsid = wdSsid,
+                        wifiDirectPass = wdPass
                     )
                 }
 
@@ -316,7 +338,9 @@ object NetworkUtils {
                         code = code,
                         directHttpUrl = base,
                         directUrls = listOf(base),
-                        autoAccept = autoAccept
+                        autoAccept = autoAccept,
+                        wifiDirectSsid = wdSsid,
+                        wifiDirectPass = wdPass
                     )
                 } else if (scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss") {
                     val wsScheme = if (scheme == "https" || scheme == "wss") "wss" else "ws"
@@ -324,10 +348,17 @@ object NetworkUtils {
                     ParsedShareInput(
                         code = code,
                         relayWsUrl = "$wsScheme://$authority",
-                        autoAccept = autoAccept
+                        autoAccept = autoAccept,
+                        wifiDirectSsid = wdSsid,
+                        wifiDirectPass = wdPass
                     )
                 } else {
-                    ParsedShareInput(code = code, autoAccept = autoAccept)
+                    ParsedShareInput(
+                        code = code,
+                        autoAccept = autoAccept,
+                        wifiDirectSsid = wdSsid,
+                        wifiDirectPass = wdPass
+                    )
                 }
             }.getOrDefault(ParsedShareInput(code = code))
         }

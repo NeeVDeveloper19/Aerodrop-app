@@ -32,12 +32,14 @@ import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.ServerSocket
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -61,7 +63,7 @@ class LocalPortalServer(
     private val onTransferCancelledByPeer: (code: String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var serverSocket: ServerSocket? = null
+    private var serverSocketChannel: ServerSocketChannel? = null
     private val running = AtomicBoolean(false)
 
     @Volatile
@@ -87,25 +89,30 @@ class LocalPortalServer(
 
     private val httpClient = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
-            maxRequests = 40
-            maxRequestsPerHost = 16
+            maxRequests = 48
+            maxRequestsPerHost = 20
         })
-        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(20, 2, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     fun startServer(): Int {
-        if (running.get() && serverSocket != null) return port
+        if (running.get() && serverSocketChannel != null) return port
         val candidates = listOf(DEFAULT_PORT, 8766, 8767, 0)
         for (p in candidates) {
             try {
-                val ss = ServerSocket(p)
-                serverSocket = ss
-                port = ss.localPort
+                val ssc = ServerSocketChannel.open().apply {
+                    configureBlocking(true)
+                    socket().reuseAddress = true
+                    runCatching { socket().receiveBufferSize = 2 * 1024 * 1024 }
+                    socket().bind(InetSocketAddress(p), 64)
+                }
+                serverSocketChannel = ssc
+                port = ssc.socket().localPort
                 running.set(true)
-                scope.launch { acceptLoop(ss) }
+                scope.launch { acceptLoop(ssc) }
                 return port
             } catch (_: Exception) {
             }
@@ -172,32 +179,34 @@ class LocalPortalServer(
     fun stopServer() {
         running.set(false)
         try {
-            serverSocket?.close()
+            serverSocketChannel?.close()
         } catch (_: Exception) {
         }
-        serverSocket = null
+        serverSocketChannel = null
     }
 
-    private suspend fun acceptLoop(ss: ServerSocket) = withContext(Dispatchers.IO) {
+    private suspend fun acceptLoop(ssc: ServerSocketChannel) = withContext(Dispatchers.IO) {
         while (running.get() && isActive) {
             try {
-                val socket = ss.accept()
-                scope.launch { handleClient(socket) }
+                val socketChannel = ssc.accept()
+                scope.launch { handleClient(socketChannel) }
             } catch (_: Exception) {
                 if (!running.get()) break
             }
         }
     }
 
-    private suspend fun handleClient(socket: Socket) {
-        socket.use { client ->
+    private suspend fun handleClient(socketChannel: SocketChannel) {
+        socketChannel.use { ch ->
+            val client = ch.socket()
             runCatching {
                 client.tcpNoDelay = true
-                client.sendBufferSize = 1024 * 1024
-                client.receiveBufferSize = 1024 * 1024
+                client.sendBufferSize = 2 * 1024 * 1024
+                client.receiveBufferSize = 2 * 1024 * 1024
+                client.trafficClass = 0x10
             }
             val input = BufferedInputStream(client.getInputStream(), 512 * 1024)
-            val output = BufferedOutputStream(client.getOutputStream(), 512 * 1024)
+            val output = BufferedOutputStream(client.getOutputStream(), 1024 * 1024)
 
             while (running.get()) {
                 client.soTimeout = 30000
@@ -309,6 +318,7 @@ class LocalPortalServer(
                                 isLastFile = (index == files.lastIndex),
                                 rangeHeader = headers["range"],
                                 keepAlive = streamKeepAlive,
+                                socketChannel = ch,
                                 output = output
                             )
                         } finally {
@@ -385,6 +395,7 @@ class LocalPortalServer(
         isLastFile: Boolean,
         rangeHeader: String?,
         keepAlive: Boolean,
+        socketChannel: SocketChannel,
         output: OutputStream
     ) {
         val totalSize = file.sizeBytes
@@ -421,27 +432,54 @@ class LocalPortalServer(
 
         val status = if (isPartial) "206 Partial Content" else "200 OK"
         writeResponseHeader(output, status, file.mimeType, contentLength, extraHeaders, keepAlive)
+        output.flush()
 
-        val bufSize = 512 * 1024
+        val bufSize = 1024 * 1024
         val afd = runCatching { context.contentResolver.openAssetFileDescriptor(file.uri, "r") }.getOrNull()
         if (afd != null) {
             val fis = FileInputStream(afd.fileDescriptor)
             try {
                 val channel = fis.channel
-                channel.position(afd.startOffset + startByte)
-                val byteArray = ByteArray(bufSize)
-                val bb = ByteBuffer.wrap(byteArray)
+                var pos = afd.startOffset + startByte
                 var remaining = if (contentLength > 0) contentLength else Long.MAX_VALUE
-                while (remaining > 0) {
-                    bb.clear()
-                    if (remaining < bufSize) {
-                        bb.limit(remaining.toInt())
+
+                // Kernel zero-copy sendfile path via FileChannel.transferTo -> SocketChannel
+                var useFallbackRead = isProbeRange || contentLength <= 0
+                if (!useFallbackRead) {
+                    try {
+                        while (remaining > 0 && !outgoingCancelled.get()) {
+                            val burst = minOf(remaining, 4L * 1024L * 1024L)
+                            val transferred = channel.transferTo(pos, burst, socketChannel)
+                            if (transferred <= 0L) {
+                                useFallbackRead = true
+                                break
+                            }
+                            pos += transferred
+                            remaining -= transferred
+                            reportOutgoingChunk(transferred.toInt(), isProbeRange = false)
+                        }
+                    } catch (_: Exception) {
+                        if (remaining > 0 && !outgoingCancelled.get()) {
+                            useFallbackRead = true
+                        }
                     }
-                    val read = channel.read(bb)
-                    if (read <= 0) break
-                    output.write(byteArray, 0, read)
-                    if (contentLength > 0) remaining -= read
-                    reportOutgoingChunk(read, isProbeRange)
+                }
+
+                if (useFallbackRead && remaining > 0 && !outgoingCancelled.get()) {
+                    channel.position(pos)
+                    val byteArray = ByteArray(bufSize)
+                    val bb = ByteBuffer.wrap(byteArray)
+                    while (remaining > 0 && !outgoingCancelled.get()) {
+                        bb.clear()
+                        if (remaining < bufSize) {
+                            bb.limit(remaining.toInt())
+                        }
+                        val read = channel.read(bb)
+                        if (read <= 0) break
+                        output.write(byteArray, 0, read)
+                        if (contentLength > 0) remaining -= read
+                        reportOutgoingChunk(read, isProbeRange)
+                    }
                 }
             } finally {
                 runCatching { fis.close() }
@@ -462,7 +500,7 @@ class LocalPortalServer(
                 }
                 val buffer = ByteArray(bufSize)
                 var remaining = if (contentLength > 0) contentLength else Long.MAX_VALUE
-                while (remaining > 0) {
+                while (remaining > 0 && !outgoingCancelled.get()) {
                     val maxRead = minOf(buffer.size.toLong(), remaining).toInt()
                     val read = input.read(buffer, 0, maxRead)
                     if (read == -1) break

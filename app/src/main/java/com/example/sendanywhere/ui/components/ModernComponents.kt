@@ -34,15 +34,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.History
@@ -50,9 +56,11 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.PhoneIphone
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
@@ -92,6 +100,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -100,6 +109,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -114,6 +124,8 @@ import com.example.sendanywhere.model.IncomingTransferOffer
 import com.example.sendanywhere.model.NearbyPeer
 import com.example.sendanywhere.model.ShareMode
 import com.example.sendanywhere.model.TransferState
+import com.example.sendanywhere.nfc.NfcAvailability
+import com.example.sendanywhere.nfc.NfcShareManager
 import com.example.sendanywhere.ui.theme.AppThemeMode
 import com.example.sendanywhere.ui.theme.CoralRose
 import com.example.sendanywhere.ui.theme.CyberCyan
@@ -747,6 +759,8 @@ fun RadarScannerCard(
     isReceiveScreen: Boolean,
     isActive: Boolean = true,
     hasSelectedFiles: Boolean = false,
+    isWifiDirectActive: Boolean = false,
+    onEnableWifiDirect: (() -> Unit)? = null,
     onPeerClick: (NearbyPeer) -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -768,20 +782,40 @@ fun RadarScannerCard(
                     text = if (!isReceiveScreen && hasSelectedFiles && peers.isNotEmpty()) {
                         "Tap any device below to send your selected files directly"
                     } else {
-                        "Works across Android & Apple on same Wi-Fi/Hotspot"
+                        "Wi-Fi + 5GHz Wi-Fi Direct + BLE Proximity Radar"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            TextButton(
-                onClick = {
-                    refreshPulseCount++
-                    onRefresh()
+            Spacer(modifier = Modifier.width(6.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (onEnableWifiDirect != null) {
+                    LiquidLensBox(
+                        tier = LiquidGlassTier.SUBTLE_INSET,
+                        cornerRadius = 999.dp,
+                        tintColor = if (isWifiDirectActive) EmeraldMint else CyberCyan,
+                        tintAlpha = if (isWifiDirectActive) 0.22f else 0.14f,
+                        onClick = onEnableWifiDirect
+                    ) {
+                        Text(
+                            text = if (isWifiDirectActive) "5GHz P2P On" else "5GHz Direct",
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (isWifiDirectActive) EmeraldMint else CyberCyan,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
-            ) {
-                Text("Refresh", color = CyberCyan, maxLines = 1, softWrap = false)
+                TextButton(
+                    onClick = {
+                        refreshPulseCount++
+                        onRefresh()
+                    }
+                ) {
+                    Text("Refresh", color = CyberCyan, maxLines = 1, softWrap = false)
+                }
             }
         }
 
@@ -865,7 +899,7 @@ fun RadarScannerCard(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${peer.platform.label} • ${peer.host}",
+                                    text = "${peer.platform.label} • ${peer.transport.badge} • ${peer.host}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -1043,6 +1077,24 @@ fun ActiveTransferProgressCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = if (isFailed) CoralRose else MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        if (!isDone && !isFailed) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = EmeraldMint,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Background Safe • Continues streaming even if you switch or close app",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldMint
+                )
+            }
         }
 
         if (!session.isSender && session.files.isNotEmpty()) {
@@ -1491,6 +1543,345 @@ fun CrossPlatformAndSettingsSheet(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NfcTapAndWriteSheet(
+    nfcAvailability: NfcAvailability,
+    hasActiveSendSession: Boolean,
+    activeCode: String?,
+    isWifiDirectActive: Boolean,
+    nfcWriteModeReusable: Boolean,
+    nfcWriteStatus: String?,
+    onSetWriteModeReusable: (Boolean) -> Unit,
+    onEnableWifiDirect: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isDark = LocalIsDarkTheme.current
+    val sheetBg = if (isDark) Color(0xFF0B1224).copy(alpha = 0.96f) else Color(0xFFF6F9FF).copy(alpha = 0.98f)
+    val cardBg = if (isDark) Color.White.copy(alpha = 0.07f) else Color(0xFF0F294A).copy(alpha = 0.05f)
+    val cardBorder = if (isDark) Color.White.copy(alpha = 0.20f) else Color(0xFF0F294A).copy(alpha = 0.12f)
+
+    val pulseTransition = rememberInfiniteTransition(label = "nfcPulse")
+    val pulseScale by pulseTransition.animateFloat(
+        initialValue = 0.72f,
+        targetValue = 1.25f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "nfcRingScale"
+    )
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.65f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "nfcRingAlpha"
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = sheetBg,
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier.size(88.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(82.dp)
+                        .graphicsLayer {
+                            scaleX = pulseScale
+                            scaleY = pulseScale
+                            alpha = pulseAlpha
+                        }
+                        .border(2.dp, CyberCyan, CircleShape)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(58.dp)
+                        .clip(CircleShape)
+                        .background(Brush.linearGradient(listOf(LiquidBlue, CyberCyan))),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Nfc,
+                        contentDescription = "NFC Tap & Share",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+
+            Text(
+                text = "NFC Tap & Share",
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                textAlign = TextAlign.Center
+            )
+
+            if (!nfcAvailability.hasHardware) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = CoralRose.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, CoralRose.copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = "This device does not have NFC hardware. You can still share via 5GHz Wi-Fi Direct, QR, or WhatsApp link!",
+                        modifier = Modifier.padding(14.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else if (!nfcAvailability.isEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = CoralRose.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, CoralRose.copy(alpha = 0.35f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "NFC is currently turned OFF on your phone.",
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = { NfcShareManager.openNfcSettings(context) },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = LiquidBlue)
+                        ) {
+                            Text("Enable NFC in Settings", color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, cardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "1. Phone-to-Phone Tap",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = EmeraldMint
+                        )
+                        Text(
+                            text = if (hasActiveSendSession && activeCode != null) {
+                                "Close this sheet and hold the receiver's unlocked phone back-to-back with yours. Key $activeCode streams immediately!"
+                            } else {
+                                "Start a Send session first, then touch phones back-to-back (even if receiver's AeroDrop app is closed!)."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (hasActiveSendSession && !isWifiDirectActive) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            OutlinedButton(
+                                onClick = onEnableWifiDirect,
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text("Boost with Router-Free 5GHz Wi-Fi Direct")
+                            }
+                        } else if (isWifiDirectActive) {
+                            Text(
+                                text = "5GHz Wi-Fi Direct credentials embedded in NFC tap!",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldMint
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    color = cardBg,
+                    border = BorderStroke(1.dp, cardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "2. Write to Physical NFC Tag / Sticker",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = CyberCyan
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                false to "Live Transfer",
+                                true to "Reusable App Tag"
+                            ).forEach { (isReusable, label) ->
+                                val selected = nfcWriteModeReusable == isReusable
+                                val enabled = isReusable || hasActiveSendSession
+                                Surface(
+                                    onClick = { if (enabled) onSetWriteModeReusable(isReusable) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) LiquidBlue.copy(alpha = 0.25f) else cardBg,
+                                    border = BorderStroke(1.dp, if (selected) CyberCyan else cardBorder)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 9.dp, horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = if (enabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (nfcWriteModeReusable || !hasActiveSendSession) {
+                                "Tap any blank NTAG213/215/216 tag against the back of your phone to turn it into an instant AeroDrop launcher tag."
+                            } else {
+                                "Tap a physical NFC sticker to write key $activeCode directly onto it for 1-tap auto-download."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (!nfcWriteStatus.isNullOrBlank()) {
+                            Text(
+                                text = nfcWriteStatus,
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = if ("Written" in nfcWriteStatus || "Formatted" in nfcWriteStatus) EmeraldMint else CoralRose
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text("Done")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TextNoteBeamSheet(
+    onSendTextNote: (title: String, body: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isDark = LocalIsDarkTheme.current
+    val sheetBg = if (isDark) Color(0xFF0B1224).copy(alpha = 0.96f) else Color(0xFFF6F9FF).copy(alpha = 0.98f)
+    val clipboard = LocalClipboardManager.current
+    var titleDraft by remember { mutableStateOf("") }
+    var textDraft by remember { mutableStateOf("") }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = sheetBg,
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.EditNote, contentDescription = null, tint = CyberCyan)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Beam Clipboard or Note",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty()
+                        if (pasted.isNotBlank()) textDraft = pasted
+                    }
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = CyberCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Paste", color = CyberCyan)
+                }
+            }
+
+            OutlinedTextField(
+                value = titleDraft,
+                onValueChange = { titleDraft = it },
+                label = { Text("Note Title (optional)") },
+                placeholder = { Text("Quick_Note") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp)
+            )
+
+            OutlinedTextField(
+                value = textDraft,
+                onValueChange = { textDraft = it },
+                label = { Text("Text, Link, or Snippet") },
+                placeholder = { Text("Paste or type anything to beam to Android, iPhone, or Mac...") },
+                minLines = 4,
+                maxLines = 8,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp)
+            )
+
+            Button(
+                onClick = { onSendTextNote(titleDraft, textDraft) },
+                enabled = textDraft.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = LiquidBlue)
+            ) {
+                Text("Create Key & Beam Note", fontWeight = FontWeight.Bold, color = Color.White)
             }
         }
     }
