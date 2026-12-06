@@ -3,7 +3,9 @@ package com.example.sendanywhere.viewmodel
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,9 +32,11 @@ import com.example.sendanywhere.ui.theme.AppThemeMode
 import com.example.sendanywhere.utils.FileStorageHelper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -115,17 +119,54 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     @Volatile
     private var pendingUploadDecision: CompletableDeferred<Boolean>? = null
 
+    private var activeReceiveJob: Job? = null
+    private var networkRefreshJob: Job? = null
+
+    @Volatile
+    private var activeIncomingSourceUrl: String? = null
+
+    @Volatile
+    private var lastTransportSignature: String = ""
+
+    @Volatile
+    private var lastLinkSignature: String = ""
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            refreshNetwork()
+            scheduleNetworkRefresh()
         }
 
         override fun onLost(network: Network) {
-            refreshNetwork()
+            scheduleNetworkRefresh()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val sig = buildString {
+                append(network.networkHandle)
+                append(':')
+                append(networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+                append(':')
+                append(networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+                append(':')
+                append(networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+            }
+            if (sig != lastTransportSignature) {
+                lastTransportSignature = sig
+                scheduleNetworkRefresh()
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val addrs = linkProperties.linkAddresses.joinToString(",") { it.address?.hostAddress.orEmpty() }
+            val sig = "${network.networkHandle}:${linkProperties.interfaceName}:$addrs"
+            if (sig != lastLinkSignature) {
+                lastLinkSignature = sig
+                scheduleNetworkRefresh()
+            }
         }
     }
 
-    private val localServer = LocalPortalServer(
+    private val localServer: LocalPortalServer = LocalPortalServer(
         context = appContext,
         deviceNameProvider = { _uiState.value.deviceName },
         onReceiverAccepted = { code, platform ->
@@ -340,12 +381,43 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     snackbarMessage = msg
                 )
             }
+        },
+        onTransferCancelledByPeer = { code ->
+            val current = _uiState.value.activeSession
+            if (current != null &&
+                current.isSender &&
+                current.code6Digit == code &&
+                current.state != TransferState.COMPLETED
+            ) {
+                outgoingStartedAtMs = 0L
+                TransferForegroundService.stop(appContext)
+                localServer.clearOfferedFiles()
+                relayClient.cancelActive(notifyPeer = false)
+                nsdManager.registerService(_uiState.value.deviceName, _uiState.value.portalPort, null)
+                _uiState.update {
+                    it.copy(
+                        activeSession = null,
+                        snackbarMessage = "Receiver cancelled the transfer."
+                    )
+                }
+            }
         }
     )
 
     init {
         TransferNotificationManager.ensureChannels(appContext)
         TransferForegroundService.onCancelRequested = { cancelOrResetSession() }
+        relayClient.onOfferRevoked = { reason ->
+            if (_uiState.value.pendingIncomingOffer != null && _uiState.value.activeSession == null) {
+                TransferNotificationManager.dismissIncomingOfferNotification(appContext)
+                _uiState.update {
+                    it.copy(
+                        pendingIncomingOffer = null,
+                        snackbarMessage = reason
+                    )
+                }
+            }
+        }
         startNetworking()
         runCatching {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
@@ -381,11 +453,21 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun refreshNetwork() {
+    private fun scheduleNetworkRefresh() {
+        networkRefreshJob?.cancel()
+        networkRefreshJob = viewModelScope.launch {
+            delay(350L)
+            refreshNetwork(forceReconnect = true)
+        }
+    }
+
+    fun refreshNetwork(forceReconnect: Boolean = false) {
         viewModelScope.launch {
-            val (ip, wifi) = withContext(Dispatchers.IO) {
+            val (ip, wifi, ipv6) = withContext(Dispatchers.IO) {
                 val localIp = NetworkUtils.getLocalIpAddress()
-                localIp to NetworkUtils.isLanOrHotspotAvailable(appContext, localIp)
+                val lan = NetworkUtils.isLanOrHotspotAvailable(appContext, localIp)
+                val globalV6 = NetworkUtils.getGlobalIpv6Address()
+                Triple(localIp, lan, globalV6)
             }
             _uiState.update {
                 it.copy(
@@ -393,10 +475,51 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     isWifiConnected = wifi
                 )
             }
-            nsdManager.start(_uiState.value.deviceName, _uiState.value.portalPort, _uiState.value.activeSession?.code6Digit)
+            val active = _uiState.value.activeSession
+            nsdManager.start(_uiState.value.deviceName, _uiState.value.portalPort, active?.code6Digit)
             val candidates = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
             relayClient.prewarmRelays(candidates) { best ->
                 fastestResolvedRelay = best.wsUrl
+            }
+
+            if (forceReconnect && active != null && active.isSender &&
+                active.state != TransferState.COMPLETED && active.state != TransferState.FAILED
+            ) {
+                val port = _uiState.value.portalPort
+                val isAnywhere = active.shareMode == ShareMode.ANYWHERE
+                if (active.state == TransferState.WAITING_FOR_RECEIVER) {
+                    val directUrls = buildList {
+                        if (!ip.isNullOrBlank()) add("http://$ip:$port")
+                        if (isAnywhere && !ipv6.isNullOrBlank()) add("http://[$ipv6]:$port")
+                    }.distinct()
+                    val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+                    val effectiveRelay = fastestResolvedRelay?.takeIf { it in candidateRelays }
+                        ?: candidateRelays.firstOrNull().orEmpty()
+                    val relayWebUrl = NetworkUtils.relayWsToWebUrl(effectiveRelay, active.code6Digit)
+                    val localUrl = ip?.let { "http://$it:$port/?code=${active.code6Digit}" } ?: ""
+                    val updatedShare = NetworkUtils.buildSmartShareLink(active.code6Digit, relayWebUrl, directUrls)
+                    _uiState.update { s ->
+                        val cur = s.activeSession
+                        if (cur != null && cur.isSender && cur.code6Digit == active.code6Digit &&
+                            cur.state == TransferState.WAITING_FOR_RECEIVER
+                        ) {
+                            s.copy(
+                                activeSession = cur.copy(
+                                    localPortalUrl = relayWebUrl ?: localUrl,
+                                    universalShareUrl = updatedShare
+                                )
+                            )
+                        } else {
+                            s
+                        }
+                    }
+                    if (isAnywhere && directUrls.isNotEmpty()) {
+                        relayClient.updateDirectUrls(active.code6Digit, directUrls)
+                    }
+                }
+                if (isAnywhere) {
+                    relayClient.reconnectSenderOnNetworkSwitch()
+                }
             }
         }
     }
@@ -1037,7 +1160,13 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             indeterminate = true
         )
 
-        viewModelScope.launch {
+        activeReceiveJob?.cancel()
+        activeIncomingSourceUrl = offer.sourceUrl
+        if (offer.sourceUrl != null) {
+            relayClient.cancelActive(notifyPeer = false)
+        }
+
+        activeReceiveJob = viewModelScope.launch {
             val result = if (offer.sourceUrl != null) {
                 localServer.downloadOfferFromHttpPeer(offer) { transferred, speed ->
                     updateReceiveProgress(transferred, speed)
@@ -1048,6 +1177,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
+            activeIncomingSourceUrl = null
             TransferForegroundService.stop(appContext)
             result.fold(
                 onSuccess = { (savedUris, avgSpeed) ->
@@ -1094,8 +1224,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 },
                 onFailure = { err ->
                     _uiState.update { s ->
+                        val cur = s.activeSession ?: return@update s
                         s.copy(
-                            activeSession = s.activeSession?.copy(
+                            activeSession = cur.copy(
                                 state = TransferState.FAILED,
                                 errorMessage = err.message ?: "Download failed"
                             ),
@@ -1136,19 +1267,34 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         if (offer.isWebUpload) {
             pendingUploadDecision?.complete(false)
             pendingUploadDecision = null
-        } else if (offer.sourceUrl == null) {
+        } else if (offer.sourceUrl != null) {
+            localServer.notifyCancelToPeer(offer.sourceUrl, offer.code)
+            relayClient.cancelActive(notifyPeer = false)
+        } else {
             relayClient.declineOffer(offer.code)
         }
         _uiState.update { it.copy(snackbarMessage = "Incoming transfer declined.") }
     }
 
     fun cancelOrResetSession() {
+        val current = _uiState.value.activeSession
+        val sourceUrl = activeIncomingSourceUrl
+        activeIncomingSourceUrl = null
+        activeReceiveJob?.cancel()
+        activeReceiveJob = null
         outgoingStartedAtMs = 0L
+        TransferNotificationManager.dismissIncomingOfferNotification(appContext)
         TransferForegroundService.stop(appContext)
+        if (current != null && !current.isSender && !sourceUrl.isNullOrBlank() &&
+            current.state != TransferState.COMPLETED
+        ) {
+            localServer.notifyCancelToPeer(sourceUrl, current.code6Digit)
+        }
         localServer.clearOfferedFiles()
-        relayClient.cancelActive()
+        localServer.cancelActiveTransfers()
+        relayClient.cancelActive(notifyPeer = current?.state != TransferState.COMPLETED)
         nsdManager.registerService(_uiState.value.deviceName, _uiState.value.portalPort, null)
-        _uiState.update { it.copy(activeSession = null) }
+        _uiState.update { it.copy(activeSession = null, pendingIncomingOffer = null) }
     }
 
     fun clearHistory() {

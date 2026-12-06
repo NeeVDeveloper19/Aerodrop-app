@@ -17,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
@@ -37,6 +38,7 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,7 +55,8 @@ class LocalPortalServer(
     private val onIncomingStreamStarted: (IncomingTransferOffer) -> Unit,
     private val onIncomingStreamProgress: (transferredBytes: Long, totalBytes: Long, speedBytesPerSec: Long) -> Unit,
     private val onIncomingStreamCompleted: (IncomingTransferOffer, List<Uri>, Long) -> Unit,
-    private val onIncomingStreamFailed: (String) -> Unit
+    private val onIncomingStreamFailed: (String) -> Unit,
+    private val onTransferCancelledByPeer: (code: String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
@@ -75,16 +78,20 @@ class LocalPortalServer(
     private var lastOutgoingTickMs: Long = 0L
     private var outgoingBytesSinceTick: Long = 0L
     private val outgoingCompletedFired = AtomicBoolean(false)
+    private val outgoingCancelled = AtomicBoolean(false)
+    private val incomingCancelled = AtomicBoolean(false)
+    private val activeOutgoingSockets = Collections.synchronizedSet(mutableSetOf<Socket>())
+    private val activeIncomingCalls = Collections.synchronizedSet(mutableSetOf<Call>())
 
     private val httpClient = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
-            maxRequests = 32
+            maxRequests = 40
             maxRequestsPerHost = 16
         })
-        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
     fun startServer(): Int {
@@ -109,6 +116,7 @@ class LocalPortalServer(
         offeredFiles = files
         totalServedBytes.set(0L)
         outgoingCompletedFired.set(false)
+        outgoingCancelled.set(false)
         synchronized(outgoingTickLock) {
             lastOutgoingTickMs = 0L
             outgoingBytesSinceTick = 0L
@@ -116,6 +124,7 @@ class LocalPortalServer(
     }
 
     fun clearOfferedFiles() {
+        outgoingCancelled.set(true)
         activeCode = ""
         offeredFiles = emptyList()
         totalServedBytes.set(0L)
@@ -123,6 +132,38 @@ class LocalPortalServer(
         synchronized(outgoingTickLock) {
             lastOutgoingTickMs = 0L
             outgoingBytesSinceTick = 0L
+        }
+        closeActiveOutgoingSockets()
+    }
+
+    fun cancelActiveTransfers() {
+        incomingCancelled.set(true)
+        outgoingCancelled.set(true)
+        synchronized(activeIncomingCalls) {
+            activeIncomingCalls.forEach { runCatching { it.cancel() } }
+            activeIncomingCalls.clear()
+        }
+        closeActiveOutgoingSockets()
+    }
+
+    fun notifyCancelToPeer(baseUrl: String, code: String) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        if (cleanBase.isBlank() || code.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$cleanBase/api/cancel?code=$code")
+                    .post(ByteArray(0).toRequestBody(null))
+                    .build()
+                httpClient.newCall(req).execute().close()
+            }
+        }
+    }
+
+    private fun closeActiveOutgoingSockets() {
+        synchronized(activeOutgoingSockets) {
+            activeOutgoingSockets.forEach { runCatching { it.close() } }
+            activeOutgoingSockets.clear()
         }
     }
 
@@ -224,6 +265,19 @@ class LocalPortalServer(
                         output.flush()
                     }
 
+                    method == "POST" && pathOnly == "/api/cancel" -> {
+                        val reqCode = parseQueryParam(query, "code") ?: activeCode
+                        val body = """{"cancelled":true}""".toByteArray(Charsets.UTF_8)
+                        writeResponseHeader(output, "200 OK", "application/json", body.size.toLong(), keepAlive = keepAlive)
+                        output.write(body)
+                        output.flush()
+                        if (reqCode.isNotBlank() && reqCode == activeCode) {
+                            clearOfferedFiles()
+                            onTransferCancelledByPeer(reqCode)
+                        }
+                        break
+                    }
+
                     (method == "GET" || method == "HEAD") && pathOnly.startsWith("/api/download/") -> {
                         val indexStr = pathOnly.removePrefix("/api/download/")
                         val index = indexStr.toIntOrNull()
@@ -246,14 +300,19 @@ class LocalPortalServer(
                         }
                         onReceiverAccepted(activeCode, platform)
                         val streamKeepAlive = keepAlive && targetFile.sizeBytes > 0L
-                        streamFileToSocket(
-                            file = targetFile,
-                            isLastFile = (index == files.lastIndex),
-                            rangeHeader = headers["range"],
-                            keepAlive = streamKeepAlive,
-                            output = output
-                        )
-                        if (!streamKeepAlive) break
+                        activeOutgoingSockets.add(client)
+                        try {
+                            streamFileToSocket(
+                                file = targetFile,
+                                isLastFile = (index == files.lastIndex),
+                                rangeHeader = headers["range"],
+                                keepAlive = streamKeepAlive,
+                                output = output
+                            )
+                        } finally {
+                            activeOutgoingSockets.remove(client)
+                        }
+                        if (!streamKeepAlive || outgoingCancelled.get()) break
                     }
 
                     method == "POST" && pathOnly == "/api/upload" -> {
@@ -738,6 +797,7 @@ class LocalPortalServer(
         onProgress: (transferred: Long, speed: Long) -> Unit
     ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
         val baseUrl = offer.sourceUrl ?: return@withContext Result.failure(IllegalStateException("Missing peer URL"))
+        incomingCancelled.set(false)
         try {
             val acceptReq = Request.Builder()
                 .url("$baseUrl/api/accept?code=${offer.code}")
@@ -770,6 +830,9 @@ class LocalPortalServer(
             }
 
             for (file in offer.files) {
+                if (incomingCancelled.get() || !isActive) {
+                    throw IllegalStateException("Cancelled")
+                }
                 val ranges = NetworkUtils.computeParallelRanges(file.sizeBytes)
                 val target = FileStorageHelper.openParallelDownloadTarget(context, file.name, file.mimeType)
                 try {
@@ -783,19 +846,27 @@ class LocalPortalServer(
                                     val maxRetries = 3
                                     val buf = ByteArray(256 * 1024)
                                     while (true) {
+                                        if (incomingCancelled.get() || !isActive) {
+                                            throw IllegalStateException("Cancelled")
+                                        }
+                                        val reqStart = range.start + rangeReceived
+                                        val req = Request.Builder()
+                                            .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
+                                            .header("Range", "bytes=$reqStart-${range.end}")
+                                            .get()
+                                            .build()
+                                        val call = httpClient.newCall(req)
+                                        activeIncomingCalls.add(call)
                                         try {
-                                            val reqStart = range.start + rangeReceived
-                                            val req = Request.Builder()
-                                                .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
-                                                .header("Range", "bytes=$reqStart-${range.end}")
-                                                .get()
-                                                .build()
-                                            httpClient.newCall(req).execute().use { resp ->
+                                            call.execute().use { resp ->
+                                                if (resp.code == 404) {
+                                                    throw IllegalStateException("Sender cancelled or closed the transfer.")
+                                                }
                                                 if (resp.code != 206) {
                                                     throw IllegalStateException("Peer does not support parallel range (HTTP ${resp.code})")
                                                 }
                                                 val input = resp.body.byteStream()
-                                                while (isActive && rangeReceived < range.length) {
+                                                while (isActive && !incomingCancelled.get() && rangeReceived < range.length) {
                                                     val maxRead = minOf(buf.size.toLong(), range.length - rangeReceived).toInt()
                                                     val read = input.read(buf, 0, maxRead)
                                                     if (read == -1) break
@@ -810,15 +881,19 @@ class LocalPortalServer(
                                                     reportReceived(read)
                                                 }
                                             }
-                                            if (!isActive) throw IllegalStateException("Download cancelled")
+                                            if (incomingCancelled.get() || !isActive) {
+                                                throw IllegalStateException("Download cancelled")
+                                            }
                                             if (rangeReceived < range.length) {
                                                 throw java.io.IOException("Incomplete range ($rangeReceived/${range.length})")
                                             }
                                             break
                                         } catch (ioe: java.io.IOException) {
-                                            if (!isActive || attempt >= maxRetries) throw ioe
+                                            if (incomingCancelled.get() || !isActive || attempt >= maxRetries) throw ioe
                                             attempt++
                                             kotlinx.coroutines.delay(500L * attempt)
+                                        } finally {
+                                            activeIncomingCalls.remove(call)
                                         }
                                     }
                                 }
@@ -834,14 +909,22 @@ class LocalPortalServer(
                             var attempt = 0
                             val maxRetries = 3
                             while (true) {
+                                if (incomingCancelled.get() || !isActive) {
+                                    throw IllegalStateException("Download cancelled")
+                                }
+                                val reqBuilder = Request.Builder()
+                                    .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
+                                    .get()
+                                if (fileReceived > 0L) {
+                                    reqBuilder.header("Range", "bytes=$fileReceived-")
+                                }
+                                val call = httpClient.newCall(reqBuilder.build())
+                                activeIncomingCalls.add(call)
                                 try {
-                                    val reqBuilder = Request.Builder()
-                                        .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
-                                        .get()
-                                    if (fileReceived > 0L) {
-                                        reqBuilder.header("Range", "bytes=$fileReceived-")
-                                    }
-                                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                                    call.execute().use { resp ->
+                                        if (resp.code == 404) {
+                                            throw IllegalStateException("Sender cancelled or closed the transfer.")
+                                        }
                                         if (fileReceived > 0L && resp.code != 206) {
                                             throw IllegalStateException("Peer does not support resume (HTTP ${resp.code})")
                                         }
@@ -849,7 +932,7 @@ class LocalPortalServer(
                                             throw IllegalStateException("HTTP ${resp.code} downloading ${file.name}")
                                         }
                                         val input = resp.body.byteStream()
-                                        while (isActive) {
+                                        while (isActive && !incomingCancelled.get()) {
                                             val read = input.read(buf)
                                             if (read == -1) break
                                             out.write(buf, 0, read)
@@ -857,7 +940,7 @@ class LocalPortalServer(
                                             reportReceived(read)
                                         }
                                     }
-                                    if (!isActive) {
+                                    if (incomingCancelled.get() || !isActive) {
                                         throw IllegalStateException("Download cancelled")
                                     }
                                     if (file.sizeBytes > 0L && fileReceived < file.sizeBytes) {
@@ -865,12 +948,14 @@ class LocalPortalServer(
                                     }
                                     break
                                 } catch (ioe: java.io.IOException) {
-                                    if (!isActive || attempt >= maxRetries || file.sizeBytes <= 0L) {
+                                    if (incomingCancelled.get() || !isActive || attempt >= maxRetries || file.sizeBytes <= 0L) {
                                         throw ioe
                                     }
                                     attempt++
                                     out.flush()
                                     kotlinx.coroutines.delay(500L * attempt)
+                                } finally {
+                                    activeIncomingCalls.remove(call)
                                 }
                             }
                             out.flush()

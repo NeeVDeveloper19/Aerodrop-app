@@ -196,8 +196,8 @@ function joinOffer() {
       } else if (msg.type === 'TRANSFER_DONE') {
         document.getElementById('progBar').style.width = '100%';
         document.getElementById('progText').textContent = 'Download complete!';
-      } else if (msg.type === 'ERROR') {
-        document.getElementById('offerBox').innerHTML = '<p style="color:#FB7185">' + msg.message + '</p>';
+      } else if (msg.type === 'CANCEL' || msg.type === 'ERROR') {
+        document.getElementById('offerBox').innerHTML = '<p style="color:#FB7185">' + (msg.message || 'Transfer cancelled.') + '</p>';
       }
     } else {
       if (fileWritable) {
@@ -416,14 +416,30 @@ wss.on("connection", (ws, req) => {
         boundCode = code;
         role = "sender";
         const existing = sessions.get(code);
-        const receiverWs = existing && existing.senderWs === ws ? existing.receiverWs : null;
-        sessions.set(code, { senderWs: ws, receiverWs, offer: msg, createdAt: Date.now() });
+        if (existing?.reattachTimer) {
+          clearTimeout(existing.reattachTimer);
+          existing.reattachTimer = null;
+        }
+        const canReattach = Boolean(existing && (msg.reattach === true || existing.senderWs === ws));
+        const receiverWs = canReattach ? existing.receiverWs : null;
+        const streamingActive = canReattach ? Boolean(existing.streamingActive) : false;
+        const cleanOffer = { ...msg };
+        delete cleanOffer.reattach;
+        sessions.set(code, {
+          senderWs: ws,
+          receiverWs,
+          offer: cleanOffer,
+          streamingActive,
+          reattachTimer: null,
+          createdAt: existing?.createdAt || Date.now()
+        });
         break;
       }
       case "JOIN": {
         const code = String(msg.code || "").trim();
         const s = sessions.get(code);
-        if (!s || !s.senderWs || s.senderWs.readyState !== 1) {
+        const senderAlive = s && ((s.senderWs && s.senderWs.readyState === 1) || s.reattachTimer != null);
+        if (!senderAlive) {
           safeSendJson(ws, { type: "ERROR", message: `No active sender for key ${code}.` });
           return;
         }
@@ -434,18 +450,31 @@ wss.on("connection", (ws, req) => {
         break;
       }
       case "ACCEPT":
-      case "ACCEPT_PARALLEL":
+      case "ACCEPT_PARALLEL": {
+        const code = String(msg.code || boundCode || "").trim();
+        const s = sessions.get(code);
+        if (!s) return;
+        s.streamingActive = true;
+        const target = role === "receiver" ? s.senderWs : s.receiverWs;
+        safeSendJson(target, msg);
+        break;
+      }
       case "PULL_RANGE":
-      case "DECLINE":
       case "FILE_START":
       case "FILE_END":
-      case "TRANSFER_DONE": {
+      case "TRANSFER_DONE":
+      case "DECLINE":
+      case "CANCEL": {
         const code = String(msg.code || boundCode || "").trim();
         const s = sessions.get(code);
         if (!s) return;
         const target = role === "receiver" ? s.senderWs : s.receiverWs;
         safeSendJson(target, msg);
-        if (msg.type === "DECLINE" || msg.type === "TRANSFER_DONE") {
+        if (msg.type === "DECLINE" || msg.type === "CANCEL" || msg.type === "TRANSFER_DONE") {
+          if (s.reattachTimer) {
+            clearTimeout(s.reattachTimer);
+            s.reattachTimer = null;
+          }
           cleanupSessionPipes(code);
           sessions.delete(code);
         }
@@ -454,20 +483,45 @@ wss.on("connection", (ws, req) => {
     }
   });
 
-  ws.on("close", () => {
+  ws.on("close", (closeCode) => {
     if (!boundCode) return;
     const s = sessions.get(boundCode);
     if (!s) return;
     if (role === "sender") {
-      if (s.receiverWs && s.receiverWs.readyState === 1) {
-        safeSendJson(s.receiverWs, { type: "ERROR", message: "Sender disconnected." });
-        s.receiverWs.close();
+      if (s.senderWs === ws) {
+        const allowReattachGrace = closeCode === 4000 || (closeCode !== 1000 && s.streamingActive);
+        if (allowReattachGrace) {
+          const graceMs = closeCode === 4000 ? 15000 : 8000;
+          if (s.reattachTimer) clearTimeout(s.reattachTimer);
+          s.reattachTimer = setTimeout(() => {
+            const latest = sessions.get(boundCode);
+            if (!latest || latest.senderWs !== ws) return;
+            if (latest.receiverWs && latest.receiverWs.readyState === 1) {
+              safeSendJson(latest.receiverWs, { type: "CANCEL", code: boundCode, message: "Sender disconnected." });
+              latest.receiverWs.close();
+            }
+            cleanupSessionPipes(boundCode);
+            sessions.delete(boundCode);
+          }, graceMs);
+        } else {
+          if (s.receiverWs && s.receiverWs.readyState === 1) {
+            safeSendJson(s.receiverWs, { type: "CANCEL", code: boundCode, message: "Sender cancelled transfer." });
+            s.receiverWs.close();
+          }
+          cleanupSessionPipes(boundCode);
+          sessions.delete(boundCode);
+        }
       }
-      cleanupSessionPipes(boundCode);
-      sessions.delete(boundCode);
     } else if (role === "receiver") {
-      s.receiverWs = null;
-      cleanupSessionPipes(boundCode);
+      if (s.receiverWs === ws) {
+        s.receiverWs = null;
+        cleanupSessionPipes(boundCode);
+        if (s.streamingActive && s.senderWs && s.senderWs.readyState === 1) {
+          safeSendJson(s.senderWs, { type: "CANCEL", code: boundCode, message: "Receiver cancelled transfer." });
+          if (s.reattachTimer) clearTimeout(s.reattachTimer);
+          sessions.delete(boundCode);
+        }
+      }
     }
   });
 });

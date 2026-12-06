@@ -75,6 +75,9 @@ class ZeroWaitRelayClient(
         .build()
 
     private val pipeClient = client.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -82,12 +85,40 @@ class ZeroWaitRelayClient(
     private val activePipeCalls = Collections.synchronizedSet(mutableSetOf<Call>())
 
     @Volatile
+    var onOfferRevoked: ((String) -> Unit)? = null
+
+    @Volatile
     private var activeRelayWsUrl: String = ""
+
+    @Volatile
+    private var activeSessionCode: String = ""
+
+    @Volatile
+    private var activeRoleIsSender: Boolean = false
+
+    private val receiverStreamingStarted = AtomicBoolean(false)
+    private val isParallelMode = AtomicBoolean(false)
 
     private var activeWebSocket: WebSocket? = null
     private var activeJob: Job? = null
     private val cancelled = AtomicBoolean(false)
     private val completedSuccessfully = AtomicBoolean(false)
+
+    private data class SenderSessionConfig(
+        val req: Request,
+        val offerJson: JSONObject,
+        val code: String,
+        val files: List<SelectedFileItem>,
+        val onTransportModeResolved: (RelayTransportMode) -> Unit,
+        val onRelayConnected: () -> Unit,
+        val onReceiverAccepted: (DevicePlatform) -> Unit,
+        val onProgress: (Long, Long) -> Unit,
+        val onCompleted: () -> Unit,
+        val onError: (String) -> Unit
+    )
+
+    @Volatile
+    private var lastSenderConfig: SenderSessionConfig? = null
 
     private val parallelSentBytes = AtomicLong(0L)
     private val parallelTickLock = Any()
@@ -257,10 +288,13 @@ class ZeroWaitRelayClient(
         onCompleted: () -> Unit,
         onError: (String) -> Unit
     ) {
-        cancelActive()
+        cancelActive(notifyPeer = false)
         cancelled.set(false)
         completedSuccessfully.set(false)
         streamingStarted.set(false)
+        isParallelMode.set(false)
+        activeSessionCode = code
+        activeRoleIsSender = true
 
         loopbackOffer = LoopbackOffer(
             code = code,
@@ -303,6 +337,18 @@ class ZeroWaitRelayClient(
             })
         }
         lastOfferPayload = offerJson
+        lastSenderConfig = SenderSessionConfig(
+            req = req,
+            offerJson = offerJson,
+            code = code,
+            files = files,
+            onTransportModeResolved = onTransportModeResolved,
+            onRelayConnected = onRelayConnected,
+            onReceiverAccepted = onReceiverAccepted,
+            onProgress = onProgress,
+            onCompleted = onCompleted,
+            onError = onError
+        )
 
         connectSenderWebSocket(
             req = req,
@@ -319,12 +365,35 @@ class ZeroWaitRelayClient(
         )
     }
 
+    fun reconnectSenderOnNetworkSwitch() {
+        val cfg = lastSenderConfig ?: return
+        if (!activeRoleIsSender || cancelled.get() || completedSuccessfully.get()) return
+        if (streamingStarted.get() && !isParallelMode.get()) return
+        runCatching { activeWebSocket?.close(4000, "Network switch") }
+        activeWebSocket = null
+        connectSenderWebSocket(
+            req = cfg.req,
+            offerJson = cfg.offerJson,
+            code = cfg.code,
+            files = cfg.files,
+            attempt = 0,
+            isReattach = true,
+            onTransportModeResolved = cfg.onTransportModeResolved,
+            onRelayConnected = cfg.onRelayConnected,
+            onReceiverAccepted = cfg.onReceiverAccepted,
+            onProgress = cfg.onProgress,
+            onCompleted = cfg.onCompleted,
+            onError = cfg.onError
+        )
+    }
+
     private fun connectSenderWebSocket(
         req: Request,
         offerJson: JSONObject,
         code: String,
         files: List<SelectedFileItem>,
         attempt: Int,
+        isReattach: Boolean = false,
         onTransportModeResolved: (RelayTransportMode) -> Unit,
         onRelayConnected: () -> Unit,
         onReceiverAccepted: (DevicePlatform) -> Unit,
@@ -338,7 +407,10 @@ class ZeroWaitRelayClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectCount = 0
                 onTransportModeResolved(RelayTransportMode.CLOUD_P2P_RELAY)
-                webSocket.send((lastOfferPayload ?: offerJson).toString())
+                val payload = JSONObject((lastOfferPayload ?: offerJson).toString()).apply {
+                    if (isReattach || attempt > 0) put("reattach", true)
+                }
+                webSocket.send(payload.toString())
                 onRelayConnected()
             }
 
@@ -347,6 +419,7 @@ class ZeroWaitRelayClient(
                 when (msg.optString("type")) {
                     "ACCEPT" -> {
                         streamingStarted.set(true)
+                        isParallelMode.set(false)
                         val plat = runCatching {
                             DevicePlatform.valueOf(msg.optString("receiverPlatform", "WEB_BROWSER"))
                         }.getOrDefault(DevicePlatform.WEB_BROWSER)
@@ -357,6 +430,7 @@ class ZeroWaitRelayClient(
                     }
                     "ACCEPT_PARALLEL" -> {
                         streamingStarted.set(true)
+                        isParallelMode.set(true)
                         parallelSentBytes.set(0L)
                         synchronized(parallelTickLock) {
                             parallelLastTickMs = System.currentTimeMillis()
@@ -395,8 +469,16 @@ class ZeroWaitRelayClient(
                         }
                     }
                     "DECLINE" -> {
-                        onError("Receiver declined the incoming transfer.")
-                        cancelActive()
+                        if (!completedSuccessfully.get() && !cancelled.get()) {
+                            cancelActive(notifyPeer = false)
+                            onError("Receiver declined the incoming transfer.")
+                        }
+                    }
+                    "CANCEL" -> {
+                        if (!completedSuccessfully.get() && !cancelled.get()) {
+                            cancelActive(notifyPeer = false)
+                            onError(msg.optString("message", "Receiver cancelled the transfer."))
+                        }
                     }
                     "ERROR" -> {
                         onError(msg.optString("message", "Relay returned an error."))
@@ -406,7 +488,7 @@ class ZeroWaitRelayClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (cancelled.get() || completedSuccessfully.get()) return
-                if (!streamingStarted.get() && reconnectCount < 4) {
+                if ((!streamingStarted.get() || isParallelMode.get()) && reconnectCount < 4) {
                     val nextAttempt = reconnectCount + 1
                     scope.launch {
                         delay(1500L * nextAttempt)
@@ -416,6 +498,7 @@ class ZeroWaitRelayClient(
                             code = code,
                             files = files,
                             attempt = nextAttempt,
+                            isReattach = true,
                             onTransportModeResolved = onTransportModeResolved,
                             onRelayConnected = onRelayConnected,
                             onReceiverAccepted = onReceiverAccepted,
@@ -430,8 +513,8 @@ class ZeroWaitRelayClient(
             }
 
             override fun onClosed(webSocket: WebSocket, codeInt: Int, reason: String) {
-                if (cancelled.get() || completedSuccessfully.get() || codeInt == 1000) return
-                if (!streamingStarted.get() && reconnectCount < 4) {
+                if (cancelled.get() || completedSuccessfully.get() || codeInt == 1000 || codeInt == 4000) return
+                if ((!streamingStarted.get() || isParallelMode.get()) && reconnectCount < 4) {
                     val nextAttempt = reconnectCount + 1
                     scope.launch {
                         delay(1500L * nextAttempt)
@@ -441,6 +524,7 @@ class ZeroWaitRelayClient(
                             code = code,
                             files = files,
                             attempt = nextAttempt,
+                            isReattach = true,
                             onTransportModeResolved = onTransportModeResolved,
                             onRelayConnected = onRelayConnected,
                             onReceiverAccepted = onReceiverAccepted,
@@ -709,6 +793,9 @@ class ZeroWaitRelayClient(
                 activeRelayWsUrl = winner.wsUrl
                 activeWebSocket = winner.ws
                 receiverFrameChannel = winner.frameChannel
+                receiverStreamingStarted.set(false)
+                activeSessionCode = code
+                activeRoleIsSender = false
                 Result.success(winner.offer to RelayTransportMode.CLOUD_P2P_RELAY)
             } else {
                 Result.failure(IllegalStateException(firstError.get() ?: "No sender found for key $code."))
@@ -749,6 +836,9 @@ class ZeroWaitRelayClient(
             activeRelayWsUrl = match.wsUrl
             activeWebSocket = match.ws
             receiverFrameChannel = match.frameChannel
+            receiverStreamingStarted.set(false)
+            activeSessionCode = code
+            activeRoleIsSender = false
             match.offer to RelayTransportMode.CLOUD_P2P_RELAY
         }
     }
@@ -759,6 +849,7 @@ class ZeroWaitRelayClient(
     ): Result<RelayLookupMatch> = suspendCancellableCoroutine { cont ->
         val frameChannel = Channel<WsFrame>(capacity = 256)
         val settled = AtomicBoolean(false)
+        val offerRevoked = AtomicBoolean(false)
         val req = runCatching { Request.Builder().url(normalizedUrl).build() }
             .getOrElse {
                 cont.resume(Result.failure(IllegalArgumentException("Invalid relay URL: $normalizedUrl")))
@@ -826,6 +917,19 @@ class ZeroWaitRelayClient(
                         frameChannel.close()
                     }
                 } else {
+                    if (!receiverStreamingStarted.get() && !cancelled.get() && activeWebSocket === webSocket) {
+                        val msg = runCatching { JSONObject(text) }.getOrNull()
+                        val type = msg?.optString("type")
+                        if (type == "CANCEL" || type == "ERROR") {
+                            if (offerRevoked.compareAndSet(false, true)) {
+                                val reason = msg.optString("message", "Sender cancelled the transfer.")
+                                onOfferRevoked?.invoke(reason)
+                            }
+                            runCatching { webSocket.close(1000, "Revoked") }
+                            frameChannel.close()
+                            return
+                        }
+                    }
                     frameChannel.trySend(WsFrame.Text(text))
                 }
             }
@@ -842,11 +946,27 @@ class ZeroWaitRelayClient(
                     cont.resume(Result.failure(IllegalStateException(err)))
                 } else {
                     frameChannel.trySend(WsFrame.Failure(err))
+                    if (activeWebSocket === webSocket &&
+                        !receiverStreamingStarted.get() &&
+                        !cancelled.get() &&
+                        offerRevoked.compareAndSet(false, true)
+                    ) {
+                        onOfferRevoked?.invoke("Sender disconnected or connection lost.")
+                    }
                 }
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            override fun onClosed(webSocket: WebSocket, closeCode: Int, reason: String) {
                 frameChannel.trySend(WsFrame.Closed)
+                if (settled.get() &&
+                    activeWebSocket === webSocket &&
+                    !receiverStreamingStarted.get() &&
+                    !cancelled.get() &&
+                    reason != "Resolved elsewhere" &&
+                    offerRevoked.compareAndSet(false, true)
+                ) {
+                    onOfferRevoked?.invoke("Sender cancelled or disconnected.")
+                }
             }
         })
 
@@ -882,6 +1002,9 @@ class ZeroWaitRelayClient(
 
         val ws = activeWebSocket ?: return@withContext Result.failure(IllegalStateException("Relay socket closed"))
         val channel = receiverFrameChannel ?: return@withContext Result.failure(IllegalStateException("No receiver channel"))
+        receiverStreamingStarted.set(true)
+        activeSessionCode = offer.code
+        activeRoleIsSender = false
 
         val relayHttpBase = wsToHttpBase(activeRelayWsUrl)
         if (relayHttpBase != null &&
@@ -937,7 +1060,9 @@ class ZeroWaitRelayClient(
                                 currentTarget = null
                             }
                             "TRANSFER_DONE" -> break@loop
-                            "ERROR" -> throw IllegalStateException(json.optString("message", "Relay error"))
+                            "CANCEL", "ERROR" -> throw IllegalStateException(
+                                json.optString("message", "Sender cancelled the transfer.")
+                            )
                         }
                     }
                     is WsFrame.Binary -> {
@@ -1017,17 +1142,24 @@ class ZeroWaitRelayClient(
                     when (val frame = channel.receive()) {
                         is WsFrame.Text -> {
                             val json = runCatching { JSONObject(frame.value) }.getOrNull() ?: continue
-                            if (json.optString("type") == "ERROR") {
-                                remoteFailure.compareAndSet(null, json.optString("message", "Sender disconnected"))
+                            val type = json.optString("type")
+                            if (type == "ERROR" || type == "CANCEL") {
+                                remoteFailure.compareAndSet(
+                                    null,
+                                    json.optString("message", "Sender cancelled the transfer.")
+                                )
+                                cancelAllPipeCalls()
                                 break
                             }
                         }
                         is WsFrame.Failure -> {
                             remoteFailure.compareAndSet(null, frame.error)
+                            cancelAllPipeCalls()
                             break
                         }
                         WsFrame.Closed -> {
                             remoteFailure.compareAndSet(null, "Relay connection closed")
+                            cancelAllPipeCalls()
                             break
                         }
                         is WsFrame.Binary -> Unit
@@ -1270,6 +1402,13 @@ class ZeroWaitRelayClient(
         }
     }
 
+    private fun cancelAllPipeCalls() {
+        synchronized(activePipeCalls) {
+            activePipeCalls.forEach { runCatching { it.cancel() } }
+            activePipeCalls.clear()
+        }
+    }
+
     fun declineOffer(code: String) {
         if (loopbackOffer?.code == code) {
             loopbackOffer = null
@@ -1278,15 +1417,26 @@ class ZeroWaitRelayClient(
             put("type", "DECLINE")
             put("code", code)
         }.toString())
-        cancelActive()
+        cancelActive(notifyPeer = false)
     }
 
-    fun cancelActive() {
+    fun cancelActive(notifyPeer: Boolean = true) {
         cancelled.set(true)
-        synchronized(activePipeCalls) {
-            activePipeCalls.forEach { runCatching { it.cancel() } }
-            activePipeCalls.clear()
+        receiverStreamingStarted.set(false)
+        val codeToNotify = activeSessionCode
+        val wasSender = activeRoleIsSender
+        activeSessionCode = ""
+        lastSenderConfig = null
+        if (notifyPeer && codeToNotify.isNotBlank()) {
+            runCatching {
+                activeWebSocket?.send(JSONObject().apply {
+                    put("type", "CANCEL")
+                    put("code", codeToNotify)
+                    put("message", if (wasSender) "Sender cancelled transfer." else "Receiver cancelled transfer.")
+                }.toString())
+            }
         }
+        cancelAllPipeCalls()
         activeJob?.cancel()
         activeJob = null
         receiverFrameChannel?.close()
