@@ -24,6 +24,7 @@ import com.example.sendanywhere.model.TransferState
 import com.example.sendanywhere.network.LocalPortalServer
 import com.example.sendanywhere.network.NetworkUtils
 import com.example.sendanywhere.network.NsdDiscoveryManager
+import com.example.sendanywhere.network.OfferCancelledException
 import com.example.sendanywhere.network.StunProbe
 import com.example.sendanywhere.network.UpnpPortMapper
 import com.example.sendanywhere.network.ZeroWaitRelayClient
@@ -31,17 +32,19 @@ import com.example.sendanywhere.service.TransferForegroundService
 import com.example.sendanywhere.service.TransferNotificationManager
 import com.example.sendanywhere.ui.theme.AppThemeMode
 import com.example.sendanywhere.utils.FileStorageHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -66,6 +69,9 @@ data class TransferUiState(
     val portalPort: Int = LocalPortalServer.DEFAULT_PORT,
     val isWifiConnected: Boolean = false,
     val selectedFiles: List<SelectedFileItem> = emptyList(),
+    val preStagedBytes: Long = 0L,
+    val preStageTotalBytes: Long = 0L,
+    val isPreStaging: Boolean = false,
     val activeSession: ActiveTransferSession? = null,
     val pendingIncomingOffer: IncomingTransferOffer? = null,
     val pendingOfferTransport: RelayTransportMode = RelayTransportMode.LOCAL_WIFI_PORTAL,
@@ -125,6 +131,17 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
 
     @Volatile
     private var activeIncomingSourceUrl: String? = null
+
+    @Volatile
+    private var draftShareCode: String? = null
+
+    @Volatile
+    private var activeIncomingOffer: IncomingTransferOffer? = null
+
+    @Volatile
+    private var pendingDirectUpgradeOffer: IncomingTransferOffer? = null
+
+    private var directUpgradeProbeJob: Job? = null
 
     @Volatile
     private var lastTransportSignature: String = ""
@@ -216,6 +233,8 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         },
         onOutgoingCompleted = {
             TransferForegroundService.stop(appContext)
+            relayClient.cancelActive(notifyPeer = false)
+            draftShareCode = null
             var completedSession: ActiveTransferSession? = null
             val elapsedMs = if (outgoingStartedAtMs > 0L) (System.currentTimeMillis() - outgoingStartedAtMs).coerceAtLeast(1L) else 0L
             outgoingStartedAtMs = 0L
@@ -247,6 +266,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val updatedHistory = (listOf(historyItem) + state.history).take(MAX_HISTORY_ITEMS)
                 saveHistoryToPrefs(updatedHistory)
                 state.copy(
+                    preStagedBytes = 0L,
+                    preStageTotalBytes = 0L,
+                    isPreStaging = false,
                     activeSession = session.copy(
                         state = TransferState.COMPLETED,
                         transferredBytes = session.totalBytes,
@@ -442,6 +464,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        relayClient.onDirectUrlsAvailable = { urls ->
+            handleDirectUrlsDiscovered(urls)
+        }
         startNetworking()
         runCatching {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
@@ -450,6 +475,20 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             nsdManager.peers.collect { peers ->
                 _uiState.update { it.copy(nearbyPeers = peers) }
+                if (peers.isNotEmpty()) {
+                    val active = _uiState.value.activeSession
+                    val pending = _uiState.value.pendingIncomingOffer
+                    val code = when {
+                        active != null && !active.isSender && active.transportMode == RelayTransportMode.CLOUD_P2P_RELAY -> active.code6Digit
+                        pending != null && _uiState.value.pendingOfferTransport == RelayTransportMode.CLOUD_P2P_RELAY -> pending.code
+                        else -> null
+                    }
+                    if (code != null) {
+                        val peerUrls = peers.sortedByDescending { it.activeCode == code }
+                            .map { "http://${it.host}:${it.port}" }
+                        handleDirectUrlsDiscovered(peerUrls)
+                    }
+                }
             }
         }
     }
@@ -511,14 +550,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
             ) {
                 val port = _uiState.value.portalPort
                 val isAnywhere = active.shareMode == ShareMode.ANYWHERE
+                val directUrls = buildList {
+                    if (!ip.isNullOrBlank()) add("http://$ip:$port")
+                    if (isAnywhere && !ipv6.isNullOrBlank()) add("http://[$ipv6]:$port")
+                }.distinct()
                 if (active.state == TransferState.WAITING_FOR_RECEIVER) {
-                    val directUrls = buildList {
-                        if (!ip.isNullOrBlank()) add("http://$ip:$port")
-                        if (isAnywhere && !ipv6.isNullOrBlank()) add("http://[$ipv6]:$port")
-                    }.distinct()
-                    val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
-                    val effectiveRelay = fastestResolvedRelay?.takeIf { it in candidateRelays }
-                        ?: candidateRelays.firstOrNull().orEmpty()
+                    val effectiveRelay = resolveEffectiveRelayUrl()
                     val relayWebUrl = NetworkUtils.relayWsToWebUrl(effectiveRelay, active.code6Digit)
                     val localUrl = ip?.let { "http://$it:$port/?code=${active.code6Digit}" } ?: ""
                     val updatedShare = NetworkUtils.buildSmartShareLink(active.code6Digit, relayWebUrl, directUrls)
@@ -537,12 +574,69 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                             s
                         }
                     }
-                    if (isAnywhere && directUrls.isNotEmpty()) {
-                        relayClient.updateDirectUrls(active.code6Digit, directUrls)
-                    }
                 }
-                if (isAnywhere) {
-                    relayClient.reconnectSenderOnNetworkSwitch()
+                if (directUrls.isNotEmpty()) {
+                    relayClient.updateDirectUrls(active.code6Digit, directUrls)
+                }
+                relayClient.reconnectSenderOnNetworkSwitch()
+            } else if (forceReconnect && wifi) {
+                val candidateUrls = buildList {
+                    activeIncomingOffer?.directUrls?.let { addAll(it) }
+                    _uiState.value.pendingIncomingOffer?.directUrls?.let { addAll(it) }
+                    _uiState.value.nearbyPeers.forEach { add("http://${it.host}:${it.port}") }
+                }.distinct()
+                if (candidateUrls.isNotEmpty()) {
+                    handleDirectUrlsDiscovered(candidateUrls)
+                }
+            }
+        }
+    }
+
+    private fun handleDirectUrlsDiscovered(urls: List<String>) {
+        if (urls.isEmpty()) return
+        val pending = _uiState.value.pendingIncomingOffer
+        val active = _uiState.value.activeSession
+        val targetCode = when {
+            active != null && !active.isSender &&
+                active.state == TransferState.STREAMING &&
+                active.transportMode == RelayTransportMode.CLOUD_P2P_RELAY -> active.code6Digit
+            pending != null && active == null &&
+                _uiState.value.pendingOfferTransport == RelayTransportMode.CLOUD_P2P_RELAY -> pending.code
+            else -> return
+        }
+
+        directUpgradeProbeJob?.cancel()
+        directUpgradeProbeJob = viewModelScope.launch {
+            val directMatch = probeFirstReachableDirectOffer(urls, targetCode, timeoutMs = 700L)
+                ?: return@launch
+
+            val currentPending = _uiState.value.pendingIncomingOffer
+            val currentActive = _uiState.value.activeSession
+            if (currentPending != null && currentActive == null && currentPending.code == targetCode) {
+                _uiState.update {
+                    it.copy(
+                        pendingIncomingOffer = directMatch.copy(
+                            mode = currentPending.mode,
+                            directUrls = (currentPending.directUrls + urls).distinct()
+                        ),
+                        pendingOfferTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                    )
+                }
+                return@launch
+            }
+
+            if (currentActive != null && !currentActive.isSender &&
+                currentActive.code6Digit == targetCode &&
+                currentActive.state == TransferState.STREAMING &&
+                currentActive.transportMode == RelayTransportMode.CLOUD_P2P_RELAY
+            ) {
+                val remainingBytes = (currentActive.totalBytes - currentActive.transferredBytes).coerceAtLeast(0L)
+                if (currentActive.files.size > 1 || remainingBytes > 4L * 1024L * 1024L) {
+                    pendingDirectUpgradeOffer = directMatch.copy(
+                        mode = currentActive.shareMode,
+                        directUrls = urls
+                    )
+                    relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
                 }
             }
         }
@@ -553,7 +647,37 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun selectShareMode(mode: ShareMode) {
+        val current = _uiState.value.activeSession
         _uiState.update { it.copy(shareMode = mode) }
+
+        if (current == null) {
+            if (mode == ShareMode.NEARBY) {
+                clearDraftPreStage()
+            } else {
+                maybeStartOrUpdateDraftPreStage()
+            }
+            return
+        }
+
+        when (current.state) {
+            TransferState.COMPLETED,
+            TransferState.FAILED,
+            TransferState.CANCELLED -> {
+                cancelOrResetSession()
+                if (mode == ShareMode.ANYWHERE && _uiState.value.selectedFiles.isNotEmpty()) {
+                    maybeStartOrUpdateDraftPreStage()
+                }
+            }
+            TransferState.WAITING_FOR_RECEIVER -> {
+                if (current.isSender && current.shareMode != mode) {
+                    val codeToKeep = current.code6Digit
+                    localServer.clearOfferedFiles()
+                    relayClient.cancelActive(notifyPeer = true)
+                    startSendSession(reuseCode = codeToKeep)
+                }
+            }
+            else -> Unit
+        }
     }
 
     fun setThemeMode(mode: AppThemeMode) {
@@ -657,6 +781,66 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    private fun resolveEffectiveRelayUrl(): String {
+        val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+        return fastestResolvedRelay?.takeIf { it in candidateRelays }
+            ?: candidateRelays.firstOrNull().orEmpty()
+    }
+
+    private fun clearDraftPreStage() {
+        draftShareCode = null
+        relayClient.cancelDraftPreStage()
+        _uiState.update {
+            it.copy(
+                preStagedBytes = 0L,
+                preStageTotalBytes = 0L,
+                isPreStaging = false
+            )
+        }
+    }
+
+    private fun maybeStartOrUpdateDraftPreStage() {
+        val state = _uiState.value
+        if (state.activeSession != null || state.shareMode != ShareMode.ANYWHERE) {
+            return
+        }
+        val files = state.selectedFiles
+        if (files.isEmpty()) {
+            clearDraftPreStage()
+            return
+        }
+        val effectiveRelay = resolveEffectiveRelayUrl()
+        if (effectiveRelay.isBlank()) return
+        val code = draftShareCode ?: NetworkUtils.generate6DigitCode().also { draftShareCode = it }
+        val targetTotal = files.sumOf { it.sizeBytes }.coerceAtMost(32L * 1024L * 1024L)
+        if (targetTotal <= 0L) return
+
+        val directUrls = listOfNotNull(state.localIpAddress?.let { "http://$it:${state.portalPort}" })
+        _uiState.update {
+            it.copy(
+                preStageTotalBytes = targetTotal,
+                isPreStaging = true
+            )
+        }
+        relayClient.startDraftPreStage(
+            relayUrl = effectiveRelay,
+            code = code,
+            senderName = state.deviceName,
+            files = files,
+            directUrls = directUrls,
+            onPreStageProgress = { uploaded, target ->
+                _uiState.update { s ->
+                    if (s.selectedFiles.isEmpty() || s.shareMode != ShareMode.ANYWHERE) s
+                    else s.copy(
+                        preStagedBytes = uploaded.coerceAtMost(target),
+                        preStageTotalBytes = target,
+                        isPreStaging = uploaded < target
+                    )
+                }
+            }
+        )
+    }
+
     fun addSelectedUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -670,6 +854,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 val merged = state.selectedFiles + resolved.filterNot { it.uri in existingUris }
                 state.copy(selectedFiles = merged)
             }
+            maybeStartOrUpdateDraftPreStage()
         }
     }
 
@@ -677,28 +862,36 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { state ->
             state.copy(selectedFiles = state.selectedFiles.filterNot { it.id == id })
         }
+        maybeStartOrUpdateDraftPreStage()
     }
 
     fun clearSelectedFiles() {
         _uiState.update { it.copy(selectedFiles = emptyList()) }
+        clearDraftPreStage()
     }
 
-    fun startSendSession() {
+    fun startSendSession(reuseCode: String? = null) {
         val files = _uiState.value.selectedFiles
         if (files.isEmpty()) {
             _uiState.update { it.copy(snackbarMessage = "Pick at least one file to stream.") }
             return
         }
-        val code = NetworkUtils.generate6DigitCode()
+        val isAnywhere = _uiState.value.shareMode == ShareMode.ANYWHERE
+        val code = reuseCode ?: draftShareCode ?: NetworkUtils.generate6DigitCode()
+        draftShareCode = null
+        if (!isAnywhere) {
+            relayClient.cancelDraftPreStage()
+            _uiState.update {
+                it.copy(preStagedBytes = 0L, preStageTotalBytes = 0L, isPreStaging = false)
+            }
+        }
         val cachedIp = _uiState.value.localIpAddress
         val port = _uiState.value.portalPort
         val initialDirectUrls = buildList {
             if (!cachedIp.isNullOrBlank()) add("http://$cachedIp:$port")
         }
         val localUrl = cachedIp?.let { "http://$it:$port/?code=$code" } ?: ""
-        val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
-        val effectiveRelayUrl = fastestResolvedRelay?.takeIf { it in candidateRelays }
-            ?: candidateRelays.firstOrNull().orEmpty()
+        val effectiveRelayUrl = resolveEffectiveRelayUrl()
         val relayWebUrl = NetworkUtils.relayWsToWebUrl(effectiveRelayUrl, code)
         val smartShareUrl = NetworkUtils.buildSmartShareLink(code, relayWebUrl, initialDirectUrls)
         val totalBytes = files.sumOf { it.sizeBytes }
@@ -709,7 +902,6 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         localServer.setOfferedFiles(code, files)
         nsdManager.registerService(_uiState.value.deviceName, port, code)
 
-        val isAnywhere = _uiState.value.shareMode == ShareMode.ANYWHERE
         val hasRelay = effectiveRelayUrl.isNotBlank()
         val initialTransport = when {
             !isAnywhere -> RelayTransportMode.LOCAL_WIFI_PORTAL
@@ -735,7 +927,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     files = descriptors,
                     totalBytes = totalBytes,
                     state = TransferState.WAITING_FOR_RECEIVER,
-                    localPortalUrl = relayWebUrl ?: localUrl,
+                    localPortalUrl = if (isAnywhere) (relayWebUrl ?: localUrl) else (localUrl.ifBlank { relayWebUrl ?: "" }),
                     universalShareUrl = smartShareUrl,
                     statusMessage = initialStatus
                 )
@@ -767,7 +959,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 if (!globalIpv6.isNullOrBlank()) add("http://[$globalIpv6]:$port")
             }.distinct()
 
-            val updatedLocalPortal = relayWebUrl ?: freshIp?.let { "http://$it:$port/?code=$code" } ?: ""
+            val updatedLocalUrl = freshIp?.let { "http://$it:$port/?code=$code" } ?: ""
+            val updatedLocalPortal = if (isAnywhere) {
+                relayWebUrl ?: updatedLocalUrl
+            } else {
+                updatedLocalUrl.ifBlank { relayWebUrl ?: "" }
+            }
             val updatedShareLink = NetworkUtils.buildSmartShareLink(code, relayWebUrl, updatedDirectUrls)
 
             _uiState.update { s ->
@@ -797,12 +994,12 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     )
                 )
             }
-            if (isAnywhere && updatedDirectUrls.isNotEmpty()) {
+            if (hasRelay && updatedDirectUrls.isNotEmpty()) {
                 relayClient.updateDirectUrls(code, updatedDirectUrls)
             }
         }
 
-        if (isAnywhere) {
+        if (isAnywhere || hasRelay) {
             outgoingStartedAtMs = 0L
             relayClient.startSenderSession(
                 relayUrl = effectiveRelayUrl,
@@ -810,31 +1007,62 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 senderName = _uiState.value.deviceName,
                 files = files,
                 directUrls = initialDirectUrls,
+                enablePreStage = isAnywhere,
+                onPreStageProgress = { uploaded, target ->
+                    if (isAnywhere) {
+                        _uiState.update { s ->
+                            val cur = s.activeSession
+                            if (cur == null || cur.code6Digit != code) s
+                            else s.copy(
+                                preStagedBytes = uploaded.coerceAtMost(target),
+                                preStageTotalBytes = target,
+                                isPreStaging = uploaded < target
+                            )
+                        }
+                    }
+                },
                 onTransportModeResolved = { resolvedMode ->
-                    _uiState.update { s ->
-                        s.copy(
-                            activeSession = s.activeSession?.copy(transportMode = resolvedMode)
-                        )
+                    if (isAnywhere) {
+                        _uiState.update { s ->
+                            s.copy(
+                                activeSession = s.activeSession?.copy(transportMode = resolvedMode)
+                            )
+                        }
                     }
                 },
                 onRelayConnected = {
-                    _uiState.update { s ->
-                        s.copy(
-                            activeSession = s.activeSession?.copy(
-                                statusMessage = "Zero-Wait stream live! Receiver anywhere can enter $code or open the link."
-                            )
-                        )
+                    if (isAnywhere) {
+                        _uiState.update { s ->
+                            val cur = s.activeSession
+                            if (cur != null && cur.state == TransferState.WAITING_FOR_RECEIVER && cur.code6Digit == code) {
+                                s.copy(
+                                    activeSession = cur.copy(
+                                        statusMessage = "Zero-Wait stream live! Receiver anywhere can enter $code or open the link."
+                                    )
+                                )
+                            } else s
+                        }
                     }
                 },
                 onReceiverAccepted = { platform ->
                     if (outgoingStartedAtMs == 0L) outgoingStartedAtMs = System.currentTimeMillis()
                     _uiState.update { s ->
+                        val cur = s.activeSession
+                        val switchedFromNearby = cur != null && cur.shareMode == ShareMode.NEARBY
                         s.copy(
-                            activeSession = s.activeSession?.copy(
+                            shareMode = if (switchedFromNearby) ShareMode.ANYWHERE else s.shareMode,
+                            isPreStaging = false,
+                            activeSession = cur?.copy(
+                                shareMode = ShareMode.ANYWHERE,
+                                transportMode = RelayTransportMode.CLOUD_P2P_RELAY,
                                 state = TransferState.STREAMING,
                                 peerPlatform = platform,
                                 peerName = platform.label,
-                                statusMessage = "Zero-wait stream active to ${platform.label}..."
+                                statusMessage = if (switchedFromNearby) {
+                                    "Wi-Fi lost • Switched to Anywhere Relay (${platform.label})..."
+                                } else {
+                                    "Zero-wait stream active to ${platform.label}..."
+                                }
                             )
                         )
                     }
@@ -869,6 +1097,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 },
                 onCompleted = {
                     TransferForegroundService.stop(appContext)
+                    localServer.clearOfferedFiles()
                     var finishedSession: ActiveTransferSession? = null
                     val elapsedMs = if (outgoingStartedAtMs > 0L) (System.currentTimeMillis() - outgoingStartedAtMs).coerceAtLeast(1L) else 0L
                     outgoingStartedAtMs = 0L
@@ -900,6 +1129,9 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         val updatedHistory = (listOf(item) + s.history).take(MAX_HISTORY_ITEMS)
                         saveHistoryToPrefs(updatedHistory)
                         s.copy(
+                            preStagedBytes = 0L,
+                            preStageTotalBytes = 0L,
+                            isPreStaging = false,
                             activeSession = session.copy(
                                 state = TransferState.COMPLETED,
                                 transferredBytes = session.totalBytes,
@@ -921,6 +1153,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                     }
                 },
                 onError = { err ->
+                    if (!isAnywhere) {
+                        // Standby relay backup failure should never disrupt Nearby Wi-Fi/Hotspot mode
+                        return@startSenderSession
+                    }
                     TransferForegroundService.stop(appContext)
                     _uiState.update { s ->
                         val current = s.activeSession
@@ -1008,28 +1244,79 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            // 0. Probe any direct URLs embedded in the pasted link (LAN, UPnP external IP, or Global IPv6)
             val candidateDirectUrls = (parsed.directUrls + listOfNotNull(parsed.directHttpUrl)).distinct()
-            if (candidateDirectUrls.isNotEmpty()) {
-                val directMatch = probeFirstReachableDirectOffer(candidateDirectUrls, code, timeoutMs = 1600L)
-                if (directMatch != null) {
-                    deliverOffer(directMatch, RelayTransportMode.LOCAL_WIFI_PORTAL)
-                    return@launch
-                }
+            val candidateRelays = if (parsed.relayWsUrl != null) {
+                listOf(parsed.relayWsUrl)
+            } else {
+                NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
             }
-
-            // 1. Check nearby LAN peers
             val peers = _uiState.value.nearbyPeers
-            val orderedPeers = peers.sortedByDescending { it.activeCode == code }
-            for (peer in orderedPeers) {
-                val offer = localServer.fetchOfferFromPeer(peer.host, peer.port)
-                if (offer != null && offer.code == code) {
-                    deliverOffer(offer, RelayTransportMode.LOCAL_WIFI_PORTAL)
+
+            if (relayClient.hasLoopbackOfferFor(code)) {
+                val res = relayClient.lookupOfferAcrossRelays(emptyList(), code)
+                res.onSuccess { (offer, transport) ->
+                    deliverOffer(offer, transport)
                     return@launch
                 }
             }
 
-            // 1b. Active Wi-Fi/Hotspot /24 subnet fallback if router blocks mDNS & UDP broadcast
+            // Race direct URLs, known nearby LAN peers, and global relays simultaneously!
+            val (directFromLink, directFromPeer, relayResult) = coroutineScope {
+                val directLinkJob = async {
+                    if (candidateDirectUrls.isNotEmpty()) {
+                        probeFirstReachableDirectOffer(candidateDirectUrls, code, timeoutMs = 700L)
+                    } else null
+                }
+                val peerJob = async {
+                    probeNearbyPeersForCode(peers, code, timeoutMs = 700L)
+                }
+                val relayJob = async {
+                    if (candidateRelays.isNotEmpty()) {
+                        relayClient.lookupOfferAcrossRelays(candidateRelays, code)
+                    } else null
+                }
+
+                val linkMatch = directLinkJob.await()
+                if (linkMatch != null) {
+                    peerJob.cancel()
+                    relayJob.cancel()
+                    relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
+                    return@coroutineScope Triple(linkMatch, null, null)
+                }
+                val peerMatch = peerJob.await()
+                if (peerMatch != null) {
+                    relayJob.cancel()
+                    relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
+                    return@coroutineScope Triple(null, peerMatch, null)
+                }
+                Triple(null, null, relayJob.await())
+            }
+
+            val fastDirect = directFromLink ?: directFromPeer
+            if (fastDirect != null) {
+                deliverOffer(fastDirect, RelayTransportMode.LOCAL_WIFI_PORTAL)
+                return@launch
+            }
+
+            if (relayResult != null && relayResult.isSuccess) {
+                val (offer, transport) = relayResult.getOrThrow()
+                // Fast parallel race on sender directUrls (first responder wins in ~15ms on same Wi-Fi, 650ms cap otherwise)
+                val upgradedOffer = if (offer.directUrls.isNotEmpty()) {
+                    probeFirstReachableDirectOffer(offer.directUrls, code, timeoutMs = 650L)
+                        ?.copy(mode = ShareMode.ANYWHERE, directUrls = offer.directUrls)
+                } else {
+                    null
+                }
+                if (upgradedOffer != null) {
+                    relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
+                    deliverOffer(upgradedOffer, RelayTransportMode.LOCAL_WIFI_PORTAL)
+                } else {
+                    deliverOffer(offer, transport)
+                }
+                return@launch
+            }
+
+            // Fallback: /24 Wi-Fi/Hotspot subnet scan only if mDNS & relay both missed
             val localIp = withContext(Dispatchers.IO) { NetworkUtils.getLocalIpAddress() }
             if (!localIp.isNullOrBlank()) {
                 val subnetOffer = localServer.scanLanSubnetForCode(localIp, code)
@@ -1039,50 +1326,47 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            // 2. Otherwise look up via ZeroWaitRelayClient (link-derived, or race all configured regions)
-            val candidateRelays = if (parsed.relayWsUrl != null) {
-                listOf(parsed.relayWsUrl)
-            } else {
-                NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+            val errMessage = when {
+                candidateRelays.isEmpty() ->
+                    "Key $code wasn't found nearby. For cross-network transfers, ask the sender to tap 'Share Link' and paste their link here."
+                else ->
+                    relayResult?.exceptionOrNull()?.message ?: "Could not find sender for key $code"
             }
-            if (candidateRelays.isEmpty() && !relayClient.hasLoopbackOfferFor(code)) {
-                _uiState.update {
-                    it.copy(
-                        isLookingUpCode = false,
-                        snackbarMessage = "Key $code wasn't found nearby. For cross-network transfers, ask the sender to tap 'Share Link' and paste their link here."
-                    )
-                }
-                return@launch
+            _uiState.update {
+                it.copy(
+                    isLookingUpCode = false,
+                    snackbarMessage = errMessage
+                )
             }
-
-            val result = relayClient.lookupOfferAcrossRelays(candidateRelays, code)
-            result.fold(
-                onSuccess = { (offer, transport) ->
-                    // Auto-upgrade to direct P2P stream if any sender directUrl (Wi-Fi/IPv6/UPnP) is reachable!
-                    val upgradedOffer = if (offer.directUrls.isNotEmpty()) {
-                        probeFirstReachableDirectOffer(offer.directUrls, code, timeoutMs = 2200L)
-                            ?.copy(mode = ShareMode.ANYWHERE)
-                    } else {
-                        null
-                    }
-                    val finalOffer = upgradedOffer ?: offer
-                    val finalTransport = if (upgradedOffer != null) {
-                        RelayTransportMode.LOCAL_WIFI_PORTAL
-                    } else {
-                        transport
-                    }
-                    deliverOffer(finalOffer, finalTransport)
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isLookingUpCode = false,
-                            snackbarMessage = err.message ?: "Could not find sender for key $code"
-                        )
-                    }
-                }
-            )
         }
+    }
+
+    private suspend fun probeNearbyPeersForCode(
+        peers: List<NearbyPeer>,
+        expectedCode: String,
+        timeoutMs: Long
+    ): IncomingTransferOffer? = coroutineScope {
+        if (peers.isEmpty()) return@coroutineScope null
+        val winner = CompletableDeferred<IncomingTransferOffer?>()
+        val jobs = peers.sortedByDescending { it.activeCode == expectedCode }.map { peer ->
+            launch(Dispatchers.IO) {
+                val offer = localServer.fetchOfferFromBaseUrl(
+                    baseUrl = "http://${peer.host}:${peer.port}",
+                    timeoutMs = timeoutMs,
+                    mode = ShareMode.NEARBY
+                )?.takeIf { it.code == expectedCode }
+                if (offer != null) {
+                    winner.complete(offer)
+                }
+            }
+        }
+        launch {
+            jobs.joinAll()
+            winner.complete(null)
+        }
+        val match = winner.await()
+        jobs.forEach { it.cancel() }
+        match
     }
 
     private suspend fun probeFirstReachableDirectOffer(
@@ -1090,13 +1374,25 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         expectedCode: String,
         timeoutMs: Long
     ): IncomingTransferOffer? = coroutineScope {
-        val candidates = urls.map { url ->
-            async(Dispatchers.IO) {
-                localServer.fetchOfferFromBaseUrl(url, timeoutMs = timeoutMs, mode = ShareMode.ANYWHERE)
+        val cleanUrls = urls.distinct().filter { it.isNotBlank() }
+        if (cleanUrls.isEmpty()) return@coroutineScope null
+        val winner = CompletableDeferred<IncomingTransferOffer?>()
+        val jobs = cleanUrls.map { url ->
+            launch(Dispatchers.IO) {
+                val offer = localServer.fetchOfferFromBaseUrl(url, timeoutMs = timeoutMs, mode = ShareMode.ANYWHERE)
                     ?.takeIf { it.code == expectedCode }
+                if (offer != null) {
+                    winner.complete(offer)
+                }
             }
-        }.awaitAll()
-        candidates.firstOrNull { it != null }
+        }
+        launch {
+            jobs.joinAll()
+            winner.complete(null)
+        }
+        val match = winner.await()
+        jobs.forEach { it.cancel() }
+        match
     }
 
     fun sendToNearbyPeer(peer: NearbyPeer) {
@@ -1196,25 +1492,191 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         )
 
         activeReceiveJob?.cancel()
+        directUpgradeProbeJob?.cancel()
+        pendingDirectUpgradeOffer = null
+        activeIncomingOffer = offer
         activeIncomingSourceUrl = offer.sourceUrl
         if (offer.sourceUrl != null) {
-            relayClient.cancelActive(notifyPeer = false)
+            relayClient.cancelActive(notifyPeer = false, closeCode = 4000)
         }
 
         activeReceiveJob = viewModelScope.launch {
-            val result = if (offer.sourceUrl != null) {
-                localServer.downloadOfferFromHttpPeer(offer) { transferred, speed ->
-                    updateReceiveProgress(transferred, speed)
+            var currentOffer = offer
+            var currentTransport = transport
+            val savedByIndex = linkedMapOf<Int, Uri>()
+            var relayFailoverAttempts = 0
+            var relayReconnectAttempts = 0
+            var finalResult: Result<Pair<List<Uri>, Long>> = Result.failure(IllegalStateException("Transfer interrupted"))
+
+            while (isActive) {
+                val nextFileIndex = currentOffer.files
+                    .firstOrNull { it.index !in savedByIndex }
+                    ?.index ?: currentOffer.files.size
+
+                if (nextFileIndex >= currentOffer.files.size) {
+                    val orderedUris = currentOffer.files.mapNotNull { savedByIndex[it.index] }
+                    finalResult = Result.success(orderedUris to 0L)
+                    break
                 }
-            } else {
-                relayClient.acceptAndStreamDownload(offer, transport) { transferred, speed ->
-                    updateReceiveProgress(transferred, speed)
+
+                activeIncomingOffer = currentOffer
+                activeIncomingSourceUrl = currentOffer.sourceUrl
+                val attemptResult = if (currentOffer.sourceUrl != null) {
+                    localServer.downloadOfferFromHttpPeer(
+                        offer = currentOffer,
+                        startFileIndex = nextFileIndex,
+                        onFileSaved = { idx, uri -> savedByIndex[idx] = uri }
+                    ) { transferred, speed ->
+                        updateReceiveProgress(transferred, speed)
+                    }
+                } else {
+                    relayClient.acceptAndStreamDownload(
+                        offer = currentOffer,
+                        transportMode = currentTransport,
+                        startFileIndex = nextFileIndex,
+                        onFileSaved = { idx, uri -> savedByIndex[idx] = uri }
+                    ) { transferred, speed ->
+                        updateReceiveProgress(transferred, speed)
+                    }
                 }
+
+                if (attemptResult.isSuccess) {
+                    val (_, avgSpeed) = attemptResult.getOrThrow()
+                    if (currentOffer.sourceUrl != null) {
+                        relayClient.cancelActive(notifyPeer = false, closeCode = 1000)
+                    }
+                    val orderedUris = currentOffer.files.mapNotNull { savedByIndex[it.index] }
+                    finalResult = Result.success(orderedUris to avgSpeed)
+                    break
+                }
+
+                val err = attemptResult.exceptionOrNull() ?: IllegalStateException("Download failed")
+
+                // 1. Check if we intentionally interrupted relay to upgrade to same-Wi-Fi P2P
+                val upgrade = pendingDirectUpgradeOffer
+                if (upgrade != null) {
+                    pendingDirectUpgradeOffer = null
+                    currentOffer = upgrade
+                    currentTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                    _uiState.update { s ->
+                        s.copy(
+                            activeSession = s.activeSession?.copy(
+                                transportMode = RelayTransportMode.LOCAL_WIFI_PORTAL,
+                                statusMessage = "Same Wi-Fi detected • Switched to Direct P2P!"
+                            )
+                        )
+                    }
+                    continue
+                }
+
+                if (err is CancellationException || _uiState.value.activeSession == null || !isActive) {
+                    finalResult = Result.failure(err)
+                    break
+                }
+
+                val errMsg = err.message.orEmpty().lowercase()
+                val explicitCancel = err is OfferCancelledException ||
+                    "cancelled" in errMsg ||
+                    "declined" in errMsg
+                if (explicitCancel) {
+                    finalResult = Result.failure(err)
+                    break
+                }
+
+                // 2. Wi-Fi / LAN dropped mid-transfer -> automatic fallback to Anywhere Cloud Relay!
+                if (currentOffer.sourceUrl != null && relayFailoverAttempts < 1) {
+                    relayFailoverAttempts++
+                    val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+                    if (candidateRelays.isNotEmpty()) {
+                        _uiState.update { s ->
+                            s.copy(
+                                activeSession = s.activeSession?.copy(
+                                    shareMode = ShareMode.ANYWHERE,
+                                    transportMode = RelayTransportMode.CLOUD_P2P_RELAY,
+                                    statusMessage = "Wi-Fi lost • Switching to Anywhere Relay..."
+                                )
+                            )
+                        }
+                        TransferForegroundService.updateProgress(
+                            appContext,
+                            "Switching to Anywhere Relay",
+                            "Resuming transfer over internet...",
+                            0,
+                            indeterminate = true
+                        )
+                        var recoveredOffer: Pair<IncomingTransferOffer, RelayTransportMode>? = null
+                        repeat(3) {
+                            if (recoveredOffer == null) {
+                                val lookup = relayClient.lookupOfferAcrossRelays(candidateRelays, currentOffer.code)
+                                if (lookup.isSuccess) {
+                                    recoveredOffer = lookup.getOrNull()
+                                } else {
+                                    delay(1200L)
+                                }
+                            }
+                        }
+                        if (recoveredOffer != null) {
+                            currentOffer = recoveredOffer.first
+                            currentTransport = recoveredOffer.second
+                            _uiState.update { s ->
+                                s.copy(
+                                    activeSession = s.activeSession?.copy(
+                                        shareMode = ShareMode.ANYWHERE,
+                                        transportMode = currentTransport,
+                                        statusMessage = "Resumed via Anywhere Cloud Relay!"
+                                    )
+                                )
+                            }
+                            continue
+                        }
+                    }
+                }
+
+                // 3. Relay interrupted (e.g., network handover) -> try direct Wi-Fi first, then retry relay once
+                if (currentOffer.sourceUrl == null && relayReconnectAttempts < 1) {
+                    relayReconnectAttempts++
+                    val directCandidates = buildList {
+                        addAll(currentOffer.directUrls)
+                        _uiState.value.nearbyPeers.forEach { add("http://${it.host}:${it.port}") }
+                    }.distinct()
+                    val directMatch = if (directCandidates.isNotEmpty()) {
+                        probeFirstReachableDirectOffer(directCandidates, currentOffer.code, timeoutMs = 700L)
+                    } else null
+                    if (directMatch != null) {
+                        currentOffer = directMatch.copy(directUrls = currentOffer.directUrls)
+                        currentTransport = RelayTransportMode.LOCAL_WIFI_PORTAL
+                        _uiState.update { s ->
+                            s.copy(
+                                activeSession = s.activeSession?.copy(
+                                    transportMode = RelayTransportMode.LOCAL_WIFI_PORTAL,
+                                    statusMessage = "Switched to Same Wi-Fi Direct P2P!"
+                                )
+                            )
+                        }
+                        continue
+                    }
+                    val candidateRelays = NetworkUtils.resolveCandidateRelayUrls(_uiState.value.relayServerUrl)
+                    if (candidateRelays.isNotEmpty()) {
+                        delay(1000L)
+                        val reLookup = relayClient.lookupOfferAcrossRelays(candidateRelays, currentOffer.code)
+                        if (reLookup.isSuccess) {
+                            val recovered = reLookup.getOrThrow()
+                            currentOffer = recovered.first
+                            currentTransport = recovered.second
+                            continue
+                        }
+                    }
+                }
+
+                finalResult = Result.failure(err)
+                break
             }
 
             activeIncomingSourceUrl = null
+            activeIncomingOffer = null
+            pendingDirectUpgradeOffer = null
             TransferForegroundService.stop(appContext)
-            result.fold(
+            finalResult.fold(
                 onSuccess = { (savedUris, avgSpeed) ->
                     val primaryName = offer.files.firstOrNull()?.name ?: "Downloaded File"
                     val primaryMime = offer.files.firstOrNull()?.mimeType ?: "*/*"
@@ -1241,7 +1703,7 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
                         fileCount = offer.files.size,
                         totalBytes = offer.totalBytes,
                         isSent = false,
-                        mode = offer.mode,
+                        mode = currentOffer.mode,
                         peerName = offer.senderName,
                         peerPlatform = offer.senderPlatform,
                         timestampMillis = System.currentTimeMillis(),
@@ -1329,6 +1791,10 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         val current = _uiState.value.activeSession
         val sourceUrl = activeIncomingSourceUrl
         activeIncomingSourceUrl = null
+        activeIncomingOffer = null
+        pendingDirectUpgradeOffer = null
+        directUpgradeProbeJob?.cancel()
+        draftShareCode = null
         activeReceiveJob?.cancel()
         activeReceiveJob = null
         outgoingStartedAtMs = 0L
@@ -1343,7 +1809,15 @@ class TransferViewModel(application: Application) : AndroidViewModel(application
         localServer.cancelActiveTransfers()
         relayClient.cancelActive(notifyPeer = current?.state != TransferState.COMPLETED)
         nsdManager.registerService(_uiState.value.deviceName, _uiState.value.portalPort, null)
-        _uiState.update { it.copy(activeSession = null, pendingIncomingOffer = null) }
+        _uiState.update {
+            it.copy(
+                activeSession = null,
+                pendingIncomingOffer = null,
+                preStagedBytes = 0L,
+                preStageTotalBytes = 0L,
+                isPreStaging = false
+            )
+        }
     }
 
     fun clearHistory() {

@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -364,6 +365,7 @@ fun LiquidGlassTabBar(
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val animationScope = rememberCoroutineScope()
     var currentIndex by remember { mutableIntStateOf(selectedIndex) }
+    val latestOnSelectIndex by rememberUpdatedState(onSelectIndex)
 
     val dampedDragAnimation = remember(animationScope, tabsCount) {
         DampedDragAnimation(
@@ -378,7 +380,7 @@ fun LiquidGlassTabBar(
                 val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                 currentIndex = targetIndex
                 animateToValue(targetIndex.toFloat())
-                onSelectIndex(targetIndex)
+                latestOnSelectIndex(targetIndex)
             },
             onDrag = { _, dragAmount ->
                 val tabW = ((widthRef.px - horizontalPadPx) / tabsCount).coerceAtLeast(1f)

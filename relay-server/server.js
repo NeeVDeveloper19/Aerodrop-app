@@ -12,6 +12,11 @@ const PORT = process.env.PORT || 8080;
  */
 const sessions = new Map();
 const pipes = new Map();
+const cachedPipes = new Map();
+
+const MAX_SESSION_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_GLOBAL_CACHE_BYTES = 128 * 1024 * 1024;
+let globalCachedBytes = 0;
 
 function safeSendJson(ws, payload) {
   if (ws && ws.readyState === 1) {
@@ -19,7 +24,57 @@ function safeSendJson(ws, payload) {
   }
 }
 
+function clearSessionCache(code) {
+  const s = sessions.get(code);
+  if (s && s.cachedBytes) {
+    globalCachedBytes = Math.max(0, globalCachedBytes - s.cachedBytes);
+    s.cachedBytes = 0;
+    s.cachedRanges?.clear();
+  }
+  const prefix = `${code}:`;
+  for (const [key, entry] of cachedPipes.entries()) {
+    if (key.startsWith(prefix)) {
+      clearTimeout(entry.timer);
+      cachedPipes.delete(key);
+    }
+  }
+}
+
+function evictGlobalCacheIfNeeded(incomingBytes, excludeCode) {
+  if (globalCachedBytes + incomingBytes <= MAX_GLOBAL_CACHE_BYTES) return;
+  const entries = Array.from(sessions.entries())
+    .filter(([code, s]) => code !== excludeCode && (s.cachedBytes || 0) > 0)
+    .sort((a, b) => (a[1].createdAt || 0) - (b[1].createdAt || 0));
+  for (const [oldCode] of entries) {
+    clearSessionCache(oldCode);
+    if (globalCachedBytes + incomingBytes <= MAX_GLOBAL_CACHE_BYTES) break;
+  }
+}
+
+function readCachedRange(session, fileIdx, start, end) {
+  if (!session || !session.cachedRanges) return null;
+  const chunks = session.cachedRanges.get(Number(fileIdx));
+  if (!chunks || chunks.length === 0) return null;
+  const exact = chunks.find((c) => c.start === start && c.end === end);
+  if (exact) return exact.buffer;
+  const sorted = chunks.slice().sort((a, b) => a.start - b.start);
+  let cursor = start;
+  const parts = [];
+  for (const c of sorted) {
+    if (c.end < cursor) continue;
+    if (c.start > cursor) return null;
+    const sliceStart = cursor - c.start;
+    const sliceEnd = Math.min(c.end, end) - c.start + 1;
+    parts.push(c.buffer.subarray(sliceStart, sliceEnd));
+    cursor = Math.min(c.end, end) + 1;
+    if (cursor > end) break;
+  }
+  if (cursor <= end) return null;
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+}
+
 function cleanupSessionPipes(code) {
+  clearSessionCache(code);
   const prefix = `${code}:`;
   for (const [key, entry] of pipes.entries()) {
     if (key.startsWith(prefix)) {
@@ -303,7 +358,84 @@ const server = http.createServer((req, res) => {
   }
   if (path === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size, pipe: true }));
+    res.end(JSON.stringify({ status: "ok", activeSessions: sessions.size, pipe: true, cache: true }));
+    return;
+  }
+
+  if (path.startsWith("/cache/") && req.method === "PUT") {
+    const parts = path.slice(7).split("/");
+    if (parts.length !== 4) {
+      res.writeHead(400);
+      res.end("Invalid cache path");
+      return;
+    }
+    const [code, fileIdxStr, startStr, endStr] = parts;
+    const s = sessions.get(code);
+    if (!s) {
+      res.writeHead(404);
+      res.end("Session not found");
+      return;
+    }
+    const fileIdx = Number(fileIdxStr);
+    const start = Number(startStr);
+    const end = Number(endStr);
+    const expectedLen = end - start + 1;
+    if (!Number.isFinite(fileIdx) || !Number.isFinite(start) || !Number.isFinite(end) || expectedLen <= 0 || expectedLen > 8 * 1024 * 1024) {
+      res.writeHead(400);
+      res.end("Invalid range");
+      return;
+    }
+    if ((s.cachedBytes || 0) + expectedLen > MAX_SESSION_CACHE_BYTES) {
+      res.writeHead(507);
+      res.end("Session cache limit reached");
+      return;
+    }
+    evictGlobalCacheIfNeeded(expectedLen, code);
+    if (globalCachedBytes + expectedLen > MAX_GLOBAL_CACHE_BYTES) {
+      res.writeHead(507);
+      res.end("Global cache full");
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > expectedLen + 1024) {
+        aborted = true;
+        req.destroy();
+        if (!res.writableEnded) {
+          res.writeHead(413);
+          res.end("Too large");
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      const latest = sessions.get(code);
+      if (!latest) {
+        res.writeHead(404);
+        res.end("Session closed");
+        return;
+      }
+      const buffer = Buffer.concat(chunks);
+      if (buffer.length !== expectedLen) {
+        res.writeHead(400);
+        res.end("Length mismatch");
+        return;
+      }
+      if (!latest.cachedRanges) latest.cachedRanges = new Map();
+      const arr = latest.cachedRanges.get(fileIdx) || [];
+      arr.push({ start, end, buffer });
+      latest.cachedRanges.set(fileIdx, arr);
+      latest.cachedBytes = (latest.cachedBytes || 0) + buffer.length;
+      globalCachedBytes += buffer.length;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, cachedBytes: latest.cachedBytes }));
+    });
+    req.on("error", () => {});
     return;
   }
 
@@ -324,6 +456,26 @@ const server = http.createServer((req, res) => {
     req.socket?.setNoDelay?.(true);
     req.setTimeout(0);
     res.setTimeout(0);
+
+    if (req.method === "GET") {
+      const cached = cachedPipes.get(pipeKey);
+      if (cached) {
+        clearTimeout(cached.timer);
+        cachedPipes.delete(pipeKey);
+        const s = sessions.get(code);
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(cached.buffer.length),
+          "Cache-Control": "no-store, no-transform",
+          "X-AeroDrop-Cache": "HIT"
+        });
+        res.end(cached.buffer);
+        if (s && s.senderWs && s.senderWs.readyState === 1) {
+          safeSendJson(s.senderWs, { type: "CACHE_HIT", code, bytes: cached.buffer.length });
+        }
+        return;
+      }
+    }
 
     if (req.method === "PUT") {
       const existing = pipes.get(pipeKey);
@@ -486,19 +638,35 @@ wss.on("connection", (ws, req) => {
           clearTimeout(existing.reattachTimer);
           existing.reattachTimer = null;
         }
+        if (msg.resetCache === true) {
+          clearSessionCache(code);
+        }
         const canReattach = Boolean(existing && (msg.reattach === true || existing.senderWs === ws));
         const receiverWs = canReattach ? existing.receiverWs : null;
         const streamingActive = canReattach ? Boolean(existing.streamingActive) : false;
+        const cachedRanges = existing ? existing.cachedRanges : new Map();
+        const cachedBytes = existing ? (existing.cachedBytes || 0) : 0;
         const cleanOffer = { ...msg };
         delete cleanOffer.reattach;
+        delete cleanOffer.resetCache;
         sessions.set(code, {
           senderWs: ws,
           receiverWs,
           offer: cleanOffer,
           streamingActive,
+          cachedRanges,
+          cachedBytes,
           reattachTimer: null,
           createdAt: existing?.createdAt || Date.now()
         });
+        if (canReattach && receiverWs && receiverWs.readyState === 1 &&
+            Array.isArray(cleanOffer.directUrls) && cleanOffer.directUrls.length > 0) {
+          safeSendJson(receiverWs, {
+            type: "DIRECT_URLS_AVAILABLE",
+            code,
+            directUrls: cleanOffer.directUrls
+          });
+        }
         break;
       }
       case "JOIN": {
@@ -525,7 +693,30 @@ wss.on("connection", (ws, req) => {
         safeSendJson(target, msg);
         break;
       }
-      case "PULL_RANGE":
+      case "PULL_RANGE": {
+        const code = String(msg.code || boundCode || "").trim();
+        const s = sessions.get(code);
+        if (!s) return;
+        const fileIdx = Number(msg.fileIndex);
+        const start = Number(msg.start);
+        const end = Number(msg.end);
+        const streamId = String(msg.streamId || "");
+        const cachedBuf = readCachedRange(s, fileIdx, start, end);
+        if (cachedBuf && streamId) {
+          const pipeKey = `${code}:${fileIdx}:${streamId}`;
+          cachedPipes.set(pipeKey, {
+            buffer: cachedBuf,
+            code,
+            timer: setTimeout(() => {
+              cachedPipes.delete(pipeKey);
+            }, 30000)
+          });
+        } else {
+          const target = role === "receiver" ? s.senderWs : s.receiverWs;
+          safeSendJson(target, msg);
+        }
+        break;
+      }
       case "FILE_START":
       case "FILE_END":
       case "TRANSFER_DONE":
@@ -581,9 +772,13 @@ wss.on("connection", (ws, req) => {
     } else if (role === "receiver") {
       if (s.receiverWs === ws) {
         s.receiverWs = null;
-        cleanupSessionPipes(boundCode);
-        if (s.streamingActive && s.senderWs && s.senderWs.readyState === 1) {
-          safeSendJson(s.senderWs, { type: "CANCEL", code: boundCode, message: "Receiver cancelled transfer." });
+        if (closeCode === 4000) {
+          s.streamingActive = false;
+        } else if (s.streamingActive) {
+          cleanupSessionPipes(boundCode);
+          if (s.senderWs && s.senderWs.readyState === 1) {
+            safeSendJson(s.senderWs, { type: "CANCEL", code: boundCode, message: "Receiver cancelled transfer." });
+          }
           if (s.reattachTimer) clearTimeout(s.reattachTimer);
           sessions.delete(boundCode);
         }

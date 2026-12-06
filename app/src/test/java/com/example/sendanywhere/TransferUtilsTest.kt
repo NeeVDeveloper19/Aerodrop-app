@@ -236,4 +236,11 @@ class TransferUtilsTest {
         assertEquals("wss://determined-charisma-production.up.railway.app", parsed.relayWsUrl)
         assertTrue(parsed.autoAccept)
     }
+
+    @Test
+    fun offerCancelledException_isDistinctFromIoException() {
+        val ex: Throwable = com.example.sendanywhere.network.OfferCancelledException("Cancelled by sender")
+        assertTrue(ex is IllegalStateException)
+        assertTrue(ex !is java.io.IOException)
+    }
 }

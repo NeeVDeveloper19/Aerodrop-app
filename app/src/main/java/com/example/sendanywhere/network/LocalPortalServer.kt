@@ -44,6 +44,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+class OfferCancelledException(message: String) : IllegalStateException(message)
+
 class LocalPortalServer(
     private val context: Context,
     private val deviceNameProvider: () -> String,
@@ -794,6 +796,8 @@ class LocalPortalServer(
 
     suspend fun downloadOfferFromHttpPeer(
         offer: IncomingTransferOffer,
+        startFileIndex: Int = 0,
+        onFileSaved: (Int, Uri) -> Unit = { _, _ -> },
         onProgress: (transferred: Long, speed: Long) -> Unit
     ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
         val baseUrl = offer.sourceUrl ?: return@withContext Result.failure(IllegalStateException("Missing peer URL"))
@@ -806,7 +810,10 @@ class LocalPortalServer(
             runCatching { httpClient.newCall(acceptReq).execute().close() }
 
             val savedUris = mutableListOf<Uri>()
-            val totalReceived = AtomicLong(0L)
+            val initialCompletedBytes = offer.files
+                .filter { it.index < startFileIndex }
+                .sumOf { it.sizeBytes }
+            val totalReceived = AtomicLong(initialCompletedBytes)
             val startedAt = System.currentTimeMillis()
             val progressLock = Any()
             var lastTick = startedAt
@@ -830,6 +837,7 @@ class LocalPortalServer(
             }
 
             for (file in offer.files) {
+                if (file.index < startFileIndex) continue
                 if (incomingCancelled.get() || !isActive) {
                     throw IllegalStateException("Cancelled")
                 }
@@ -843,7 +851,7 @@ class LocalPortalServer(
                                 async(Dispatchers.IO) {
                                     var rangeReceived = 0L
                                     var attempt = 0
-                                    val maxRetries = 3
+                                    val maxRetries = 2
                                     val buf = ByteArray(256 * 1024)
                                     while (true) {
                                         if (incomingCancelled.get() || !isActive) {
@@ -860,7 +868,7 @@ class LocalPortalServer(
                                         try {
                                             call.execute().use { resp ->
                                                 if (resp.code == 404) {
-                                                    throw IllegalStateException("Sender cancelled or closed the transfer.")
+                                                    throw OfferCancelledException("Sender cancelled or closed the transfer.")
                                                 }
                                                 if (resp.code != 206) {
                                                     throw IllegalStateException("Peer does not support parallel range (HTTP ${resp.code})")
@@ -891,7 +899,7 @@ class LocalPortalServer(
                                         } catch (ioe: java.io.IOException) {
                                             if (incomingCancelled.get() || !isActive || attempt >= maxRetries) throw ioe
                                             attempt++
-                                            kotlinx.coroutines.delay(500L * attempt)
+                                            kotlinx.coroutines.delay(350L * attempt)
                                         } finally {
                                             activeIncomingCalls.remove(call)
                                         }
@@ -907,10 +915,10 @@ class LocalPortalServer(
                         val buf = ByteArray(512 * 1024)
                         BufferedOutputStream(rawOut, 512 * 1024).use { out ->
                             var attempt = 0
-                            val maxRetries = 3
+                            val maxRetries = 2
                             while (true) {
                                 if (incomingCancelled.get() || !isActive) {
-                                    throw IllegalStateException("Download cancelled")
+                                    throw IllegalStateException("Cancelled")
                                 }
                                 val reqBuilder = Request.Builder()
                                     .url("$baseUrl/api/download/${file.index}?code=${offer.code}")
@@ -923,7 +931,7 @@ class LocalPortalServer(
                                 try {
                                     call.execute().use { resp ->
                                         if (resp.code == 404) {
-                                            throw IllegalStateException("Sender cancelled or closed the transfer.")
+                                            throw OfferCancelledException("Sender cancelled or closed the transfer.")
                                         }
                                         if (fileReceived > 0L && resp.code != 206) {
                                             throw IllegalStateException("Peer does not support resume (HTTP ${resp.code})")
@@ -953,7 +961,7 @@ class LocalPortalServer(
                                     }
                                     attempt++
                                     out.flush()
-                                    kotlinx.coroutines.delay(500L * attempt)
+                                    kotlinx.coroutines.delay(350L * attempt)
                                 } finally {
                                     activeIncomingCalls.remove(call)
                                 }
@@ -964,6 +972,7 @@ class LocalPortalServer(
                     target.closeStreams()
                     target.finalize()
                     savedUris.add(target.uri)
+                    onFileSaved(file.index, target.uri)
                 } catch (e: Exception) {
                     target.abort()
                     throw e

@@ -56,7 +56,8 @@ import kotlin.coroutines.resume
 data class RelayProbeResult(
     val wsUrl: String,
     val latencyMs: Long,
-    val supportsPipe: Boolean
+    val supportsPipe: Boolean,
+    val supportsCache: Boolean = false
 )
 
 class ZeroWaitRelayClient(
@@ -84,10 +85,14 @@ class ZeroWaitRelayClient(
         .build()
 
     private val pipeSupportCache = ConcurrentHashMap<String, Boolean>()
+    private val cacheSupportCache = ConcurrentHashMap<String, Boolean>()
     private val activePipeCalls = Collections.synchronizedSet(mutableSetOf<Call>())
 
     @Volatile
     var onOfferRevoked: ((String) -> Unit)? = null
+
+    @Volatile
+    var onDirectUrlsAvailable: ((List<String>) -> Unit)? = null
 
     @Volatile
     private var activeRelayWsUrl: String = ""
@@ -103,6 +108,13 @@ class ZeroWaitRelayClient(
 
     private var activeWebSocket: WebSocket? = null
     private var activeJob: Job? = null
+    private var preStageJob: Job? = null
+    private val preStagedFileIndices = Collections.synchronizedSet(mutableSetOf<Int>())
+    private val preStagedBytesTotal = AtomicLong(0L)
+    @Volatile
+    private var isDraftPreStageSession: Boolean = false
+    @Volatile
+    private var preStageProgressCallback: ((Long, Long) -> Unit)? = null
     private val cancelled = AtomicBoolean(false)
     private val completedSuccessfully = AtomicBoolean(false)
 
@@ -230,8 +242,15 @@ class ZeroWaitRelayClient(
                             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                             val json = runCatching { JSONObject(resp.body.string()) }.getOrNull()
                             val supportsPipe = json?.optBoolean("pipe", false) == true
+                            val supportsCache = json?.optBoolean("cache", false) == true
                             pipeSupportCache[httpBase] = supportsPipe
-                            RelayProbeResult(wsUrl = wsUrl, latencyMs = elapsed, supportsPipe = supportsPipe)
+                            cacheSupportCache[httpBase] = supportsCache
+                            RelayProbeResult(
+                                wsUrl = wsUrl,
+                                latencyMs = elapsed,
+                                supportsPipe = supportsPipe,
+                                supportsCache = supportsCache
+                            )
                         }
                     }.getOrNull()
                 }
@@ -247,6 +266,13 @@ class ZeroWaitRelayClient(
         scope.launch(Dispatchers.IO) {
             val best = selectFastestRelay(candidateWsUrls, probeTimeoutMs = 15000L)
             if (best != null) {
+                val httpBase = wsToHttpBase(best.wsUrl)
+                if (httpBase != null) {
+                    runCatching {
+                        val req = Request.Builder().url("$httpBase/health").get().build()
+                        pipeClient.newCall(req).execute().close()
+                    }
+                }
                 onBestSelected(best)
             }
         }
@@ -268,7 +294,9 @@ class ZeroWaitRelayClient(
                 if (!resp.isSuccessful) return@use false
                 val json = JSONObject(resp.body.string())
                 val supported = json.optBoolean("pipe", false)
+                val cacheSupported = json.optBoolean("cache", false)
                 pipeSupportCache[relayHttpBase] = supported
+                cacheSupportCache[relayHttpBase] = cacheSupported
                 supported
             }
         }.getOrDefault(false)
@@ -278,12 +306,182 @@ class ZeroWaitRelayClient(
     private var lastOfferPayload: JSONObject? = null
     private val streamingStarted = AtomicBoolean(false)
 
+    fun isDraftActiveFor(code: String): Boolean =
+        isDraftPreStageSession && activeRoleIsSender && activeSessionCode == code && !cancelled.get()
+
+    fun startDraftPreStage(
+        relayUrl: String,
+        code: String,
+        senderName: String,
+        files: List<SelectedFileItem>,
+        directUrls: List<String> = emptyList(),
+        onPreStageProgress: (uploadedBytes: Long, targetBytes: Long) -> Unit = { _, _ -> }
+    ) {
+        val normalizedUrl = NetworkUtils.normalizeRelayWsUrl(relayUrl)
+        if (normalizedUrl.isBlank() || files.isEmpty()) return
+
+        if (isDraftPreStageSession && activeSessionCode == code && !cancelled.get()) {
+            updateDraftPreStageFiles(code, senderName, files, directUrls, onPreStageProgress)
+            return
+        }
+
+        cancelActive(notifyPeer = true)
+        cancelled.set(false)
+        completedSuccessfully.set(false)
+        streamingStarted.set(false)
+        isParallelMode.set(false)
+        isDraftPreStageSession = true
+        activeSessionCode = code
+        activeRoleIsSender = true
+        activeRelayWsUrl = normalizedUrl
+        preStagedFileIndices.clear()
+        preStagedBytesTotal.set(0L)
+        preStageProgressCallback = onPreStageProgress
+
+        val req = runCatching { Request.Builder().url(normalizedUrl).build() }.getOrNull() ?: return
+        val offerJson = buildOfferJson(code, senderName, files, directUrls)
+        lastOfferPayload = offerJson
+        lastSenderConfig = SenderSessionConfig(
+            req = req,
+            offerJson = offerJson,
+            code = code,
+            files = files,
+            onTransportModeResolved = {},
+            onRelayConnected = {
+                launchPreStageUpload(code, files, onPreStageProgress)
+            },
+            onReceiverAccepted = {},
+            onProgress = { _, _ -> },
+            onCompleted = {},
+            onError = {}
+        )
+        connectSenderWebSocket(
+            req = req,
+            offerJson = offerJson,
+            code = code,
+            files = files,
+            attempt = 0,
+            onTransportModeResolved = {},
+            onRelayConnected = {
+                launchPreStageUpload(code, files, onPreStageProgress)
+            },
+            onReceiverAccepted = {},
+            onProgress = { _, _ -> },
+            onCompleted = {},
+            onError = {}
+        )
+    }
+
+    private fun updateDraftPreStageFiles(
+        code: String,
+        senderName: String,
+        files: List<SelectedFileItem>,
+        directUrls: List<String>,
+        onPreStageProgress: (uploadedBytes: Long, targetBytes: Long) -> Unit
+    ) {
+        val cfg = lastSenderConfig ?: return
+        val isAppendOnly = cfg.files.size <= files.size &&
+            cfg.files.indices.all { idx -> cfg.files[idx].id == files[idx].id }
+        if (!isAppendOnly) {
+            preStageJob?.cancel()
+            preStagedFileIndices.clear()
+            preStagedBytesTotal.set(0L)
+        }
+        val offerJson = buildOfferJson(code, senderName, files, directUrls)
+        lastOfferPayload = offerJson
+        preStageProgressCallback = onPreStageProgress
+        lastSenderConfig = cfg.copy(
+            offerJson = offerJson,
+            files = files
+        )
+        val wirePayload = if (!isAppendOnly) {
+            JSONObject(offerJson.toString()).apply { put("resetCache", true) }
+        } else {
+            offerJson
+        }
+        activeWebSocket?.send(wirePayload.toString())
+        launchPreStageUpload(code, files, onPreStageProgress)
+    }
+
+    fun promoteDraftToActiveSession(
+        code: String,
+        senderName: String,
+        files: List<SelectedFileItem>,
+        directUrls: List<String>,
+        onTransportModeResolved: (RelayTransportMode) -> Unit,
+        onRelayConnected: () -> Unit,
+        onReceiverAccepted: (DevicePlatform) -> Unit,
+        onProgress: (Long, Long) -> Unit,
+        onCompleted: () -> Unit,
+        onError: (String) -> Unit
+    ): Boolean {
+        if (!isDraftActiveFor(code)) return false
+        val cfg = lastSenderConfig ?: return false
+        isDraftPreStageSession = false
+        val offerJson = buildOfferJson(code, senderName, files, directUrls)
+        lastOfferPayload = offerJson
+        val wrappedOnRelayConnected: () -> Unit = {
+            onRelayConnected()
+            if (preStageJob == null && !streamingStarted.get() && !cancelled.get()) {
+                launchPreStageUpload(code, files, preStageProgressCallback ?: { _, _ -> })
+            }
+        }
+        lastSenderConfig = cfg.copy(
+            offerJson = offerJson,
+            files = files,
+            onTransportModeResolved = onTransportModeResolved,
+            onRelayConnected = wrappedOnRelayConnected,
+            onReceiverAccepted = onReceiverAccepted,
+            onProgress = onProgress,
+            onCompleted = onCompleted,
+            onError = onError
+        )
+        loopbackOffer = LoopbackOffer(
+            code = code,
+            senderName = senderName,
+            files = files,
+            onAccepted = { onReceiverAccepted(DevicePlatform.ANDROID) },
+            onProgress = onProgress,
+            onCompleted = onCompleted
+        )
+        onTransportModeResolved(RelayTransportMode.CLOUD_P2P_RELAY)
+        activeWebSocket?.send(offerJson.toString())
+        wrappedOnRelayConnected()
+        return true
+    }
+
+    private fun buildOfferJson(
+        code: String,
+        senderName: String,
+        files: List<SelectedFileItem>,
+        directUrls: List<String>
+    ): JSONObject = JSONObject().apply {
+        put("type", "OFFER")
+        put("code", code)
+        put("senderName", senderName)
+        put("senderPlatform", DevicePlatform.ANDROID.name)
+        put("totalBytes", files.sumOf { it.sizeBytes })
+        put("directUrls", JSONArray(directUrls))
+        put("files", JSONArray().apply {
+            files.forEachIndexed { idx, f ->
+                put(JSONObject().apply {
+                    put("index", idx)
+                    put("name", f.name)
+                    put("sizeBytes", f.sizeBytes)
+                    put("mimeType", f.mimeType)
+                })
+            }
+        })
+    }
+
     fun startSenderSession(
         relayUrl: String,
         code: String,
         senderName: String,
         files: List<SelectedFileItem>,
         directUrls: List<String> = emptyList(),
+        enablePreStage: Boolean = true,
+        onPreStageProgress: (uploadedBytes: Long, targetBytes: Long) -> Unit = { _, _ -> },
         onTransportModeResolved: (RelayTransportMode) -> Unit,
         onRelayConnected: () -> Unit = {},
         onReceiverAccepted: (DevicePlatform) -> Unit,
@@ -291,11 +489,32 @@ class ZeroWaitRelayClient(
         onCompleted: () -> Unit,
         onError: (String) -> Unit
     ) {
+        if (enablePreStage && promoteDraftToActiveSession(
+                code = code,
+                senderName = senderName,
+                files = files,
+                directUrls = directUrls,
+                onTransportModeResolved = onTransportModeResolved,
+                onRelayConnected = onRelayConnected,
+                onReceiverAccepted = onReceiverAccepted,
+                onProgress = onProgress,
+                onCompleted = onCompleted,
+                onError = onError
+            )
+        ) {
+            preStageProgressCallback = onPreStageProgress
+            return
+        }
+
         cancelActive(notifyPeer = false)
         cancelled.set(false)
         completedSuccessfully.set(false)
         streamingStarted.set(false)
         isParallelMode.set(false)
+        isDraftPreStageSession = false
+        preStagedFileIndices.clear()
+        preStagedBytesTotal.set(0L)
+        preStageProgressCallback = onPreStageProgress
         activeSessionCode = code
         activeRoleIsSender = true
 
@@ -321,24 +540,7 @@ class ZeroWaitRelayClient(
                 return
             }
 
-        val offerJson = JSONObject().apply {
-            put("type", "OFFER")
-            put("code", code)
-            put("senderName", senderName)
-            put("senderPlatform", DevicePlatform.ANDROID.name)
-            put("totalBytes", files.sumOf { it.sizeBytes })
-            put("directUrls", JSONArray(directUrls))
-            put("files", JSONArray().apply {
-                files.forEachIndexed { idx, f ->
-                    put(JSONObject().apply {
-                        put("index", idx)
-                        put("name", f.name)
-                        put("sizeBytes", f.sizeBytes)
-                        put("mimeType", f.mimeType)
-                    })
-                }
-            })
-        }
+        val offerJson = buildOfferJson(code, senderName, files, directUrls)
         lastOfferPayload = offerJson
         lastSenderConfig = SenderSessionConfig(
             req = req,
@@ -360,12 +562,158 @@ class ZeroWaitRelayClient(
             files = files,
             attempt = 0,
             onTransportModeResolved = onTransportModeResolved,
-            onRelayConnected = onRelayConnected,
+            onRelayConnected = {
+                onRelayConnected()
+                if (enablePreStage) {
+                    launchPreStageUpload(code, files, onPreStageProgress)
+                }
+            },
             onReceiverAccepted = onReceiverAccepted,
             onProgress = onProgress,
             onCompleted = onCompleted,
             onError = onError
         )
+    }
+
+    private fun launchPreStageUpload(
+        code: String,
+        files: List<SelectedFileItem>,
+        onPreStageProgress: (Long, Long) -> Unit
+    ) {
+        val httpBase = wsToHttpBase(activeRelayWsUrl) ?: return
+        preStageJob?.cancel()
+        preStageJob = scope.launch(Dispatchers.IO) {
+            if (cacheSupportCache[httpBase] != true) {
+                val ok = supportsRawHttpPipe(httpBase)
+                if (!ok || cacheSupportCache[httpBase] != true) return@launch
+            }
+            val maxCacheTotal = 32L * 1024L * 1024L
+            val targetTotal = files.sumOf { it.sizeBytes }.coerceAtMost(maxCacheTotal)
+            if (targetTotal <= 0L) return@launch
+
+            val pendingChunks = mutableListOf<Triple<Int, SelectedFileItem, ByteRange>>()
+            var plannedBytes = preStagedBytesTotal.get()
+            for ((idx, f) in files.withIndex()) {
+                if (idx in preStagedFileIndices || f.sizeBytes <= 0L) continue
+                val remainingBudget = maxCacheTotal - plannedBytes
+                if (remainingBudget <= 0L) break
+                val chunks = computeRelayChunks(f.sizeBytes)
+                var allChunksFit = true
+                for (c in chunks) {
+                    if (plannedBytes + c.length > maxCacheTotal) {
+                        allChunksFit = false
+                        break
+                    }
+                    pendingChunks.add(Triple(idx, f, c))
+                    plannedBytes += c.length
+                }
+                if (allChunksFit) preStagedFileIndices.add(idx)
+            }
+            if (pendingChunks.isEmpty()) {
+                onPreStageProgress(preStagedBytesTotal.get(), targetTotal)
+                return@launch
+            }
+
+            onPreStageProgress(preStagedBytesTotal.get(), targetTotal)
+            val queue = Channel<Triple<Int, SelectedFileItem, ByteRange>>(pendingChunks.size)
+            pendingChunks.forEach { queue.trySend(it) }
+            queue.close()
+            val workers = minOf(2, pendingChunks.size)
+            coroutineScope {
+                repeat(workers) {
+                    launch(Dispatchers.IO) {
+                        for ((idx, file, range) in queue) {
+                            if (!isActive || cancelled.get() || completedSuccessfully.get() || activeSessionCode != code) {
+                                break
+                            }
+                            if (streamingStarted.get()) break
+                            val uploaded = uploadPreStageChunk(httpBase, code, idx, file, range)
+                            if (uploaded) {
+                                val nowCached = preStagedBytesTotal.addAndGet(range.length)
+                                (preStageProgressCallback ?: onPreStageProgress).invoke(nowCached, targetTotal)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun uploadPreStageChunk(
+        relayHttpBase: String,
+        code: String,
+        fileIndex: Int,
+        file: SelectedFileItem,
+        range: ByteRange
+    ): Boolean {
+        if (cancelled.get() || activeSessionCode != code) return false
+        val length = range.length
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = length
+            override fun isOneShot(): Boolean = true
+
+            override fun writeTo(sink: BufferedSink) {
+                val bufSize = 128 * 1024
+                val afd = runCatching { context.contentResolver.openAssetFileDescriptor(file.uri, "r") }.getOrNull()
+                if (afd != null) {
+                    val fis = FileInputStream(afd.fileDescriptor)
+                    try {
+                        val channel = fis.channel
+                        channel.position(afd.startOffset + range.start)
+                        val byteArray = ByteArray(bufSize)
+                        val bb = ByteBuffer.wrap(byteArray)
+                        var remaining = length
+                        while (remaining > 0 && !cancelled.get()) {
+                            bb.clear()
+                            if (remaining < bufSize) bb.limit(remaining.toInt())
+                            val read = channel.read(bb)
+                            if (read <= 0) break
+                            sink.write(byteArray, 0, read)
+                            remaining -= read
+                        }
+                        sink.flush()
+                    } finally {
+                        runCatching { fis.close() }
+                        runCatching { afd.close() }
+                    }
+                } else {
+                    val stream = context.contentResolver.openInputStream(file.uri)
+                        ?: throw IllegalStateException("Unable to read ${file.name}")
+                    stream.use { input ->
+                        var toSkip = range.start
+                        while (toSkip > 0) {
+                            val skipped = input.skip(toSkip)
+                            if (skipped <= 0) break
+                            toSkip -= skipped
+                        }
+                        val buf = ByteArray(bufSize)
+                        var remaining = length
+                        while (remaining > 0 && !cancelled.get()) {
+                            val maxRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val read = input.read(buf, 0, maxRead)
+                            if (read == -1) break
+                            sink.write(buf, 0, read)
+                            remaining -= read
+                        }
+                        sink.flush()
+                    }
+                }
+            }
+        }
+        val req = Request.Builder()
+            .url("$relayHttpBase/cache/$code/$fileIndex/${range.start}/${range.end}")
+            .put(body)
+            .build()
+        val call = pipeClient.newCall(req)
+        activePipeCalls.add(call)
+        return try {
+            call.execute().use { it.isSuccessful }
+        } catch (_: Exception) {
+            false
+        } finally {
+            activePipeCalls.remove(call)
+        }
     }
 
     fun reconnectSenderOnNetworkSwitch() {
@@ -409,16 +757,19 @@ class ZeroWaitRelayClient(
         activeWebSocket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectCount = 0
-                onTransportModeResolved(RelayTransportMode.CLOUD_P2P_RELAY)
+                val cfg = lastSenderConfig
+                (cfg?.onTransportModeResolved ?: onTransportModeResolved)(RelayTransportMode.CLOUD_P2P_RELAY)
                 val payload = JSONObject((lastOfferPayload ?: offerJson).toString()).apply {
                     if (isReattach || attempt > 0) put("reattach", true)
                 }
                 webSocket.send(payload.toString())
-                onRelayConnected()
+                (cfg?.onRelayConnected ?: onRelayConnected)()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
+                val cfg = lastSenderConfig
+                val activeFiles = cfg?.files ?: files
                 when (msg.optString("type")) {
                     "ACCEPT" -> {
                         streamingStarted.set(true)
@@ -426,9 +777,16 @@ class ZeroWaitRelayClient(
                         val plat = runCatching {
                             DevicePlatform.valueOf(msg.optString("receiverPlatform", "WEB_BROWSER"))
                         }.getOrDefault(DevicePlatform.WEB_BROWSER)
-                        onReceiverAccepted(plat)
+                        (cfg?.onReceiverAccepted ?: onReceiverAccepted)(plat)
                         activeJob = scope.launch(Dispatchers.IO) {
-                            streamFilesOverWebSocket(webSocket, code, files, onProgress, onCompleted, onError)
+                            streamFilesOverWebSocket(
+                                webSocket,
+                                code,
+                                activeFiles,
+                                cfg?.onProgress ?: onProgress,
+                                cfg?.onCompleted ?: onCompleted,
+                                cfg?.onError ?: onError
+                            )
                         }
                     }
                     "ACCEPT_PARALLEL" -> {
@@ -443,7 +801,13 @@ class ZeroWaitRelayClient(
                         val plat = runCatching {
                             DevicePlatform.valueOf(msg.optString("receiverPlatform", "ANDROID"))
                         }.getOrDefault(DevicePlatform.ANDROID)
-                        onReceiverAccepted(plat)
+                        (cfg?.onReceiverAccepted ?: onReceiverAccepted)(plat)
+                    }
+                    "CACHE_HIT" -> {
+                        val bytes = msg.optLong("bytes", 0L).coerceAtLeast(0L).toInt()
+                        if (bytes > 0) {
+                            reportParallelSent(bytes, cfg?.onProgress ?: onProgress)
+                        }
                     }
                     "PULL_RANGE" -> {
                         val fileIndex = msg.optInt("fileIndex", -1)
@@ -451,41 +815,41 @@ class ZeroWaitRelayClient(
                         val start = msg.optLong("start", 0L)
                         val end = msg.optLong("end", -1L)
                         val httpBase = wsToHttpBase(activeRelayWsUrl)
-                        if (httpBase != null && fileIndex in files.indices && streamId.isNotBlank() && end >= start) {
+                        if (httpBase != null && fileIndex in activeFiles.indices && streamId.isNotBlank() && end >= start) {
                             scope.launch(Dispatchers.IO) {
                                 pushFileRangeToPipe(
                                     relayHttpBase = httpBase,
                                     code = code,
                                     fileIndex = fileIndex,
-                                    file = files[fileIndex],
+                                    file = activeFiles[fileIndex],
                                     streamId = streamId,
                                     start = start,
                                     end = end,
-                                    onProgress = onProgress
+                                    onProgress = cfg?.onProgress ?: onProgress
                                 )
                             }
                         }
                     }
                     "TRANSFER_DONE" -> {
                         if (!completedSuccessfully.getAndSet(true)) {
-                            onProgress(files.sumOf { it.sizeBytes }, 0L)
-                            onCompleted()
+                            (cfg?.onProgress ?: onProgress)(activeFiles.sumOf { it.sizeBytes }, 0L)
+                            (cfg?.onCompleted ?: onCompleted)()
                         }
                     }
                     "DECLINE" -> {
                         if (!completedSuccessfully.get() && !cancelled.get()) {
                             cancelActive(notifyPeer = false)
-                            onError("Receiver declined the incoming transfer.")
+                            (cfg?.onError ?: onError)("Receiver declined the incoming transfer.")
                         }
                     }
                     "CANCEL" -> {
                         if (!completedSuccessfully.get() && !cancelled.get()) {
                             cancelActive(notifyPeer = false)
-                            onError(msg.optString("message", "Receiver cancelled the transfer."))
+                            (cfg?.onError ?: onError)(msg.optString("message", "Receiver cancelled the transfer."))
                         }
                     }
                     "ERROR" -> {
-                        onError(msg.optString("message", "Relay returned an error."))
+                        (cfg?.onError ?: onError)(msg.optString("message", "Relay returned an error."))
                     }
                 }
             }
@@ -935,10 +1299,25 @@ class ZeroWaitRelayClient(
                         frameChannel.close()
                     }
                 } else {
-                    if (!receiverStreamingStarted.get() && !cancelled.get() && activeWebSocket === webSocket) {
-                        val msg = runCatching { JSONObject(text) }.getOrNull()
-                        val type = msg?.optString("type")
-                        if (type == "CANCEL" || type == "ERROR") {
+                    val msg = runCatching { JSONObject(text) }.getOrNull()
+                    val type = msg?.optString("type")
+                    if (activeWebSocket === webSocket && !cancelled.get()) {
+                        if (type == "DIRECT_URLS_AVAILABLE") {
+                            val arr = msg.optJSONArray("directUrls")
+                            val urls = buildList {
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val u = arr.optString(i, "").trim()
+                                        if (u.isNotBlank()) add(u)
+                                    }
+                                }
+                            }
+                            if (urls.isNotEmpty()) {
+                                onDirectUrlsAvailable?.invoke(urls)
+                            }
+                            return
+                        }
+                        if (!receiverStreamingStarted.get() && (type == "CANCEL" || type == "ERROR")) {
                             if (offerRevoked.compareAndSet(false, true)) {
                                 val reason = msg.optString("message", "Sender cancelled the transfer.")
                                 onOfferRevoked?.invoke(reason)
@@ -1009,13 +1388,15 @@ class ZeroWaitRelayClient(
     suspend fun acceptAndStreamDownload(
         offer: IncomingTransferOffer,
         transportMode: RelayTransportMode,
+        startFileIndex: Int = 0,
+        onFileSaved: (Int, Uri) -> Unit = { _, _ -> },
         onProgress: (transferred: Long, speed: Long) -> Unit
     ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
         cancelled.set(false)
         if (transportMode == RelayTransportMode.ON_DEVICE_LOOPBACK) {
             val local = loopbackOffer
                 ?: return@withContext Result.failure(IllegalStateException("Local offer expired"))
-            return@withContext runLoopbackStream(local, onProgress)
+            return@withContext runLoopbackStream(local, startFileIndex, onFileSaved, onProgress)
         }
 
         val ws = activeWebSocket ?: return@withContext Result.failure(IllegalStateException("Relay socket closed"))
@@ -1035,6 +1416,8 @@ class ZeroWaitRelayClient(
                 channel = channel,
                 relayHttpBase = relayHttpBase,
                 offer = offer,
+                startFileIndex = startFileIndex,
+                onFileSaved = onFileSaved,
                 onProgress = onProgress
             )
         }
@@ -1042,6 +1425,7 @@ class ZeroWaitRelayClient(
         val savedUris = mutableListOf<Uri>()
         var currentTarget: FileStorageHelper.DownloadTarget? = null
         var currentBufferedOut: BufferedOutputStream? = null
+        var currentFileIndex = 0
         var receivedTotal = 0L
         val startedAt = System.currentTimeMillis()
         var lastTick = startedAt
@@ -1061,6 +1445,7 @@ class ZeroWaitRelayClient(
                         when (json.optString("type")) {
                             "FILE_START" -> {
                                 runCatching { currentBufferedOut?.close() }
+                                currentFileIndex = json.optInt("index", currentFileIndex)
                                 val name = json.optString("name", "received_file")
                                 val mime = json.optString("mimeType", "application/octet-stream")
                                 val target = FileStorageHelper.openDownloadTarget(context, name, mime)
@@ -1068,13 +1453,16 @@ class ZeroWaitRelayClient(
                                 currentBufferedOut = BufferedOutputStream(target.outputStream, 512 * 1024)
                             }
                             "FILE_END" -> {
+                                val finishedIdx = json.optInt("index", currentFileIndex)
                                 currentBufferedOut?.flush()
                                 currentBufferedOut?.close()
                                 currentBufferedOut = null
                                 currentTarget?.let { target ->
                                     target.finalize()
                                     savedUris.add(target.uri)
+                                    onFileSaved(finishedIdx, target.uri)
                                 }
+                                currentFileIndex = finishedIdx + 1
                                 currentTarget = null
                             }
                             "TRANSFER_DONE" -> break@loop
@@ -1148,10 +1536,15 @@ class ZeroWaitRelayClient(
         channel: Channel<WsFrame>,
         relayHttpBase: String,
         offer: IncomingTransferOffer,
+        startFileIndex: Int = 0,
+        onFileSaved: (Int, Uri) -> Unit = { _, _ -> },
         onProgress: (Long, Long) -> Unit
     ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
         val savedUris = mutableListOf<Uri>()
-        val totalReceived = AtomicLong(0L)
+        val initialCompletedBytes = offer.files
+            .filter { it.index < startFileIndex }
+            .sumOf { it.sizeBytes }
+        val totalReceived = AtomicLong(initialCompletedBytes)
         val startedAt = System.currentTimeMillis()
         val progressLock = Any()
         var lastTick = startedAt
@@ -1223,6 +1616,7 @@ class ZeroWaitRelayClient(
             }.toString())
 
             for (file in offer.files) {
+                if (file.index < startFileIndex) continue
                 if (cancelled.get()) throw IllegalStateException("Cancelled")
                 val chunks = computeRelayChunks(file.sizeBytes)
                 val target = FileStorageHelper.openParallelDownloadTarget(context, file.name, file.mimeType)
@@ -1368,6 +1762,7 @@ class ZeroWaitRelayClient(
                     target.closeStreams()
                     target.finalize()
                     savedUris.add(target.uri)
+                    onFileSaved(file.index, target.uri)
                 } catch (e: Exception) {
                     target.abort()
                     throw e
@@ -1392,18 +1787,23 @@ class ZeroWaitRelayClient(
 
     private suspend fun runLoopbackStream(
         local: LoopbackOffer,
+        startFileIndex: Int = 0,
+        onFileSaved: (Int, Uri) -> Unit = { _, _ -> },
         onProgress: (Long, Long) -> Unit
     ): Result<Pair<List<Uri>, Long>> = withContext(Dispatchers.IO) {
         try {
             local.onAccepted()
             val savedUris = mutableListOf<Uri>()
             val buf = ByteArray(256 * 1024)
-            var totalBytes = 0L
+            var totalBytes = local.files
+                .filterIndexed { idx, _ -> idx < startFileIndex }
+                .sumOf { it.sizeBytes }
             val startedAt = System.currentTimeMillis()
             var lastTick = startedAt
             var bytesSinceTick = 0L
 
-            for (file in local.files) {
+            for ((idx, file) in local.files.withIndex()) {
+                if (idx < startFileIndex) continue
                 if (cancelled.get()) {
                     return@withContext Result.failure(IllegalStateException("Cancelled"))
                 }
@@ -1438,6 +1838,7 @@ class ZeroWaitRelayClient(
                     }
                     target.finalize()
                     savedUris.add(target.uri)
+                    onFileSaved(idx, target.uri)
                 } catch (e: Exception) {
                     target.abort()
                     throw e
@@ -1473,9 +1874,21 @@ class ZeroWaitRelayClient(
         cancelActive(notifyPeer = false)
     }
 
-    fun cancelActive(notifyPeer: Boolean = true) {
+    fun cancelDraftPreStage() {
+        if (isDraftPreStageSession) {
+            cancelActive(notifyPeer = true)
+        }
+    }
+
+    fun cancelActive(notifyPeer: Boolean = true, closeCode: Int = 1000) {
         cancelled.set(true)
         receiverStreamingStarted.set(false)
+        preStageJob?.cancel()
+        preStageJob = null
+        isDraftPreStageSession = false
+        preStagedFileIndices.clear()
+        preStagedBytesTotal.set(0L)
+        preStageProgressCallback = null
         val codeToNotify = activeSessionCode
         val wasSender = activeRoleIsSender
         activeSessionCode = ""
@@ -1495,7 +1908,7 @@ class ZeroWaitRelayClient(
         receiverFrameChannel?.close()
         receiverFrameChannel = null
         try {
-            activeWebSocket?.close(1000, "Cancelled")
+            activeWebSocket?.close(closeCode, if (closeCode == 4000) "Switching transport" else "Cancelled")
         } catch (_: Exception) {
         }
         activeWebSocket = null

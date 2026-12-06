@@ -479,6 +479,74 @@ fun SendScreen(
                             }
                         }
 
+                        if (uiState.shareMode == ShareMode.ANYWHERE &&
+                            (uiState.isPreStaging || uiState.preStagedBytes > 0L)
+                        ) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            val target = uiState.preStageTotalBytes.coerceAtLeast(1L)
+                            val fraction = (uiState.preStagedBytes.toFloat() / target.toFloat()).coerceIn(0f, 1f)
+                            val ready = !uiState.isPreStaging
+                            LiquidLensBox(
+                                modifier = Modifier.fillMaxWidth(),
+                                tier = LiquidGlassTier.SUBTLE_INSET,
+                                cornerRadius = 14.dp,
+                                tintColor = if (ready) EmeraldMint else CyberCyan,
+                                tintAlpha = 0.14f
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (ready) {
+                                                "Instant Delivery Ready"
+                                            } else {
+                                                "Pre-loading for 1-sec delivery..."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (ready) EmeraldMint else CyberCyan
+                                        )
+                                        Text(
+                                            text = if (ready) {
+                                                "${FormatUtils.formatBytes(uiState.preStagedBytes)} buffered"
+                                            } else {
+                                                "${FormatUtils.formatBytes(uiState.preStagedBytes)} / ${FormatUtils.formatBytes(uiState.preStageTotalBytes)}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.12f))
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(fraction)
+                                                .fillMaxHeight()
+                                                .clip(CircleShape)
+                                                .background(
+                                                    Brush.horizontalGradient(
+                                                        if (ready) listOf(EmeraldMint, CyberCyan)
+                                                        else listOf(LiquidBlue, CyberCyan)
+                                                    )
+                                                )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(6.dp))
 
                         // Always-visible primary Send CTA right at the top when files are selected!
