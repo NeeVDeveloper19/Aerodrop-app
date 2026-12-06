@@ -36,13 +36,16 @@ function pipePutToGet(entry) {
   const { putReq, putRes, getRes } = entry;
   const headers = {
     "Content-Type": "application/octet-stream",
-    "Cache-Control": "no-store",
+    "Cache-Control": "no-store, no-transform",
     "X-Accel-Buffering": "no"
   };
   if (putReq.headers["content-length"]) {
     headers["Content-Length"] = putReq.headers["content-length"];
   }
   getRes.writeHead(200, headers);
+  if (typeof getRes.flushHeaders === "function") {
+    getRes.flushHeaders();
+  }
   let finished = false;
   const cleanup = () => {
     if (entry.closed) return;
@@ -58,9 +61,13 @@ function pipePutToGet(entry) {
     }
     cleanup();
   });
-  putReq.on("aborted", () => {
+  const onPutAbort = () => {
     if (!finished && !getRes.destroyed) getRes.destroy();
     cleanup();
+  };
+  putReq.on("aborted", onPutAbort);
+  putReq.on("close", () => {
+    if (!finished && !putReq.complete) onPutAbort();
   });
   putReq.on("error", () => {
     if (!getRes.destroyed) getRes.destroy();
@@ -291,12 +298,16 @@ const server = http.createServer((req, res) => {
           }, 30000)
         };
         pipes.set(pipeKey, entry);
-        req.on("aborted", () => {
+        const onEarlyPutClose = () => {
           if (!entry.getRes && !entry.closed) {
             entry.closed = true;
             clearTimeout(entry.timer);
             pipes.delete(pipeKey);
           }
+        };
+        req.on("aborted", onEarlyPutClose);
+        req.on("close", () => {
+          if (!req.complete) onEarlyPutClose();
         });
       } else {
         res.writeHead(409);
@@ -543,6 +554,10 @@ const heartbeatInterval = setInterval(() => {
 }, 20000);
 
 wss.on("close", () => clearInterval(heartbeatInterval));
+
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+server.requestTimeout = 0;
 
 server.listen(PORT, () => {
   console.log(`AeroDrop zero-wait relay listening on :${PORT}`);

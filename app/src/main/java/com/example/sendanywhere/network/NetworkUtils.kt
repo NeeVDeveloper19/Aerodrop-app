@@ -61,7 +61,7 @@ object NetworkUtils {
      * relay for the sender and races all regions automatically when looking up a 6-digit key.
      */
     const val DEFAULT_PUBLIC_RELAY_URL =
-        "wss://aerodrop-relay-7fc7.onrender.com, wss://determined-charisma-production.up.railway.app"
+        "wss://determined-charisma-production.up.railway.app, wss://aerodrop-relay-7fc7.onrender.com"
 
     fun resolveCandidateRelayUrls(userConfiguredUrl: String): List<String> {
         val custom = userConfiguredUrl

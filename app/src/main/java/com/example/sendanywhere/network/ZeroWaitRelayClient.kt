@@ -28,6 +28,7 @@ import okhttp3.Dispatcher
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.Response
@@ -75,9 +76,10 @@ class ZeroWaitRelayClient(
         .build()
 
     private val pipeClient = client.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -125,6 +127,7 @@ class ZeroWaitRelayClient(
     @Volatile
     private var parallelLastTickMs: Long = 0L
     private var parallelBytesSinceTick: Long = 0L
+    private var parallelSmoothedSpeed: Long = 0L
 
     private sealed interface WsFrame {
         data class Text(val value: String) : WsFrame
@@ -257,8 +260,8 @@ class ZeroWaitRelayClient(
         if (pipeSupportCache[relayHttpBase] == true) return@withContext true
         runCatching {
             val probe = client.newBuilder()
-                .connectTimeout(1800, TimeUnit.MILLISECONDS)
-                .readTimeout(1800, TimeUnit.MILLISECONDS)
+                .connectTimeout(6000, TimeUnit.MILLISECONDS)
+                .readTimeout(6000, TimeUnit.MILLISECONDS)
                 .build()
             val req = Request.Builder().url("$relayHttpBase/health").get().build()
             probe.newCall(req).execute().use { resp ->
@@ -435,6 +438,7 @@ class ZeroWaitRelayClient(
                         synchronized(parallelTickLock) {
                             parallelLastTickMs = System.currentTimeMillis()
                             parallelBytesSinceTick = 0L
+                            parallelSmoothedSpeed = 0L
                         }
                         val plat = runCatching {
                             DevicePlatform.valueOf(msg.optString("receiverPlatform", "ANDROID"))
@@ -549,8 +553,14 @@ class ZeroWaitRelayClient(
             if (parallelLastTickMs == 0L) parallelLastTickMs = now
             parallelBytesSinceTick += delta
             val dt = now - parallelLastTickMs
-            if (dt >= 250L) {
-                emitSpeed = (parallelBytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+            if (dt >= 300L) {
+                val instant = (parallelBytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                parallelSmoothedSpeed = if (parallelSmoothedSpeed <= 0L) {
+                    instant
+                } else {
+                    ((instant * 35L) + (parallelSmoothedSpeed * 65L)) / 100L
+                }
+                emitSpeed = parallelSmoothedSpeed
                 parallelLastTickMs = now
                 parallelBytesSinceTick = 0L
             }
@@ -573,9 +583,11 @@ class ZeroWaitRelayClient(
         val body = object : RequestBody() {
             override fun contentType(): MediaType = "application/octet-stream".toMediaType()
             override fun contentLength(): Long = length
+            override fun isOneShot(): Boolean = true
 
             override fun writeTo(sink: BufferedSink) {
-                val bufSize = 512 * 1024
+                val bufSize = 128 * 1024
+                var flushCounter = 0
                 val afd = runCatching { context.contentResolver.openAssetFileDescriptor(file.uri, "r") }.getOrNull()
                 if (afd != null) {
                     val fis = FileInputStream(afd.fileDescriptor)
@@ -593,9 +605,12 @@ class ZeroWaitRelayClient(
                             val read = channel.read(bb)
                             if (read <= 0) break
                             sink.write(byteArray, 0, read)
+                            flushCounter++
+                            if (flushCounter % 2 == 0) sink.flush()
                             remaining -= read
                             reportParallelSent(read, onProgress)
                         }
+                        sink.flush()
                     } finally {
                         runCatching { fis.close() }
                         runCatching { afd.close() }
@@ -617,9 +632,12 @@ class ZeroWaitRelayClient(
                             val read = input.read(buf, 0, maxRead)
                             if (read == -1) break
                             sink.write(buf, 0, read)
+                            flushCounter++
+                            if (flushCounter % 2 == 0) sink.flush()
                             remaining -= read
                             reportParallelSent(read, onProgress)
                         }
+                        sink.flush()
                     }
                 }
             }
@@ -661,7 +679,7 @@ class ZeroWaitRelayClient(
             var totalSent = 0L
             var lastTick = System.currentTimeMillis()
             var bytesSinceTick = 0L
-            val buf = ByteArray(512 * 1024)
+            val buf = ByteArray(128 * 1024)
 
             for ((idx, file) in files.withIndex()) {
                 if (cancelled.get()) return
@@ -681,7 +699,7 @@ class ZeroWaitRelayClient(
                     while (!cancelled.get()) {
                         val read = input.read(buf)
                         if (read == -1) break
-                        while (ws.queueSize() > 12L * 1024L * 1024L && !cancelled.get()) {
+                        while (ws.queueSize() > 2L * 1024L * 1024L && !cancelled.get()) {
                             delay(4L)
                         }
                         if (cancelled.get()) return
@@ -1104,6 +1122,27 @@ class ZeroWaitRelayClient(
         }
     }
 
+    private fun computeRelayChunks(totalBytes: Long): List<ByteRange> {
+        if (totalBytes <= 0L) return emptyList()
+        if (totalBytes < 2L * 1024L * 1024L) {
+            return listOf(ByteRange(index = 0, start = 0L, end = totalBytes - 1L))
+        }
+        val chunkSize = if (totalBytes >= 32L * 1024L * 1024L) {
+            4L * 1024L * 1024L
+        } else {
+            2L * 1024L * 1024L
+        }
+        val result = ArrayList<ByteRange>(((totalBytes + chunkSize - 1L) / chunkSize).toInt())
+        var offset = 0L
+        var idx = 0
+        while (offset < totalBytes) {
+            val end = minOf(totalBytes - 1L, offset + chunkSize - 1L)
+            result.add(ByteRange(index = idx++, start = offset, end = end))
+            offset = end + 1L
+        }
+        return result
+    }
+
     private suspend fun acceptAndStreamParallelPipe(
         ws: WebSocket,
         channel: Channel<WsFrame>,
@@ -1117,6 +1156,7 @@ class ZeroWaitRelayClient(
         val progressLock = Any()
         var lastTick = startedAt
         var bytesSinceTick = 0L
+        var smoothedSpeed = 0L
 
         fun reportProgress(delta: Int) {
             if (delta <= 0) return
@@ -1126,8 +1166,14 @@ class ZeroWaitRelayClient(
             synchronized(progressLock) {
                 bytesSinceTick += delta
                 val dt = now - lastTick
-                if (dt >= 250L) {
-                    emitSpeed = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                if (dt >= 300L) {
+                    val instant = (bytesSinceTick * 1000L) / dt.coerceAtLeast(1L)
+                    smoothedSpeed = if (smoothedSpeed <= 0L) {
+                        instant
+                    } else {
+                        ((instant * 35L) + (smoothedSpeed * 65L)) / 100L
+                    }
+                    emitSpeed = smoothedSpeed
                     lastTick = now
                     bytesSinceTick = 0L
                 }
@@ -1178,73 +1224,80 @@ class ZeroWaitRelayClient(
 
             for (file in offer.files) {
                 if (cancelled.get()) throw IllegalStateException("Cancelled")
-                val ranges = NetworkUtils.computeParallelRanges(file.sizeBytes)
+                val chunks = computeRelayChunks(file.sizeBytes)
                 val target = FileStorageHelper.openParallelDownloadTarget(context, file.name, file.mimeType)
                 try {
                     val fileChannel = target.channel
-                    if (fileChannel != null && ranges.size > 1) {
-                        coroutineScope {
-                            ranges.map { range ->
-                                async(Dispatchers.IO) {
-                                    var rangeReceived = 0L
-                                    var attempt = 0
-                                    val maxRetries = 3
-                                    val buf = ByteArray(256 * 1024)
-                                    while (true) {
-                                        remoteFailure.get()?.let { throw IllegalStateException(it) }
-                                        val reqStart = range.start + rangeReceived
-                                        val streamId = "${file.index}_${range.index}_${attempt}_${System.nanoTime()}"
-                                        ws.send(JSONObject().apply {
-                                            put("type", "PULL_RANGE")
-                                            put("code", offer.code)
-                                            put("fileIndex", file.index)
-                                            put("streamId", streamId)
-                                            put("start", reqStart)
-                                            put("end", range.end)
-                                        }.toString())
+                    if (fileChannel != null && chunks.size > 1) {
+                        val workQueue = Channel<ByteRange>(chunks.size)
+                        chunks.forEach { workQueue.trySend(it) }
+                        workQueue.close()
+                        val workerCount = minOf(4, chunks.size)
 
-                                        val req = Request.Builder()
-                                            .url("$relayHttpBase/pipe/${offer.code}/${file.index}/$streamId")
-                                            .get()
-                                            .build()
-                                        val call = pipeClient.newCall(req)
-                                        activePipeCalls.add(call)
-                                        try {
-                                            call.execute().use { resp ->
-                                                if (!resp.isSuccessful) {
-                                                    throw java.io.IOException("Pipe HTTP ${resp.code}")
-                                                }
-                                                val input = resp.body.byteStream()
-                                                while (isActive && !cancelled.get() && rangeReceived < range.length) {
-                                                    val maxRead = minOf(buf.size.toLong(), range.length - rangeReceived).toInt()
-                                                    val read = input.read(buf, 0, maxRead)
-                                                    if (read == -1) break
-                                                    var writePos = range.start + rangeReceived
-                                                    val bb = ByteBuffer.wrap(buf, 0, read)
-                                                    while (bb.hasRemaining()) {
-                                                        val written = fileChannel.write(bb, writePos)
-                                                        if (written <= 0) throw java.io.IOException("Channel write failed")
-                                                        writePos += written
+                        coroutineScope {
+                            List(workerCount) {
+                                async(Dispatchers.IO) {
+                                    val buf = ByteArray(128 * 1024)
+                                    for (range in workQueue) {
+                                        var rangeReceived = 0L
+                                        var attempt = 0
+                                        val maxRetries = 4
+                                        while (true) {
+                                            remoteFailure.get()?.let { throw IllegalStateException(it) }
+                                            val reqStart = range.start + rangeReceived
+                                            val streamId = "${file.index}_${range.index}_${attempt}_${System.nanoTime()}"
+                                            ws.send(JSONObject().apply {
+                                                put("type", "PULL_RANGE")
+                                                put("code", offer.code)
+                                                put("fileIndex", file.index)
+                                                put("streamId", streamId)
+                                                put("start", reqStart)
+                                                put("end", range.end)
+                                            }.toString())
+
+                                            val req = Request.Builder()
+                                                .url("$relayHttpBase/pipe/${offer.code}/${file.index}/$streamId")
+                                                .get()
+                                                .build()
+                                            val call = pipeClient.newCall(req)
+                                            activePipeCalls.add(call)
+                                            try {
+                                                call.execute().use { resp ->
+                                                    if (!resp.isSuccessful) {
+                                                        throw java.io.IOException("Pipe HTTP ${resp.code}")
                                                     }
-                                                    rangeReceived += read
-                                                    reportProgress(read)
+                                                    val input = resp.body.byteStream()
+                                                    while (isActive && !cancelled.get() && rangeReceived < range.length) {
+                                                        val maxRead = minOf(buf.size.toLong(), range.length - rangeReceived).toInt()
+                                                        val read = input.read(buf, 0, maxRead)
+                                                        if (read == -1) break
+                                                        var writePos = range.start + rangeReceived
+                                                        val bb = ByteBuffer.wrap(buf, 0, read)
+                                                        while (bb.hasRemaining()) {
+                                                            val written = fileChannel.write(bb, writePos)
+                                                            if (written <= 0) throw java.io.IOException("Channel write failed")
+                                                            writePos += written
+                                                        }
+                                                        rangeReceived += read
+                                                        reportProgress(read)
+                                                    }
                                                 }
+                                                if (cancelled.get() || !isActive) {
+                                                    throw IllegalStateException("Cancelled")
+                                                }
+                                                if (rangeReceived < range.length) {
+                                                    throw java.io.IOException("Incomplete pipe chunk ($rangeReceived/${range.length})")
+                                                }
+                                                break
+                                            } catch (ioe: java.io.IOException) {
+                                                if (cancelled.get() || !isActive || attempt >= maxRetries || remoteFailure.get() != null) {
+                                                    throw ioe
+                                                }
+                                                attempt++
+                                                delay(400L * attempt)
+                                            } finally {
+                                                activePipeCalls.remove(call)
                                             }
-                                            if (cancelled.get() || !isActive) {
-                                                throw IllegalStateException("Cancelled")
-                                            }
-                                            if (rangeReceived < range.length) {
-                                                throw java.io.IOException("Incomplete pipe range ($rangeReceived/${range.length})")
-                                            }
-                                            break
-                                        } catch (ioe: java.io.IOException) {
-                                            if (cancelled.get() || !isActive || attempt >= maxRetries || remoteFailure.get() != null) {
-                                                throw ioe
-                                            }
-                                            attempt++
-                                            delay(450L * attempt)
-                                        } finally {
-                                            activePipeCalls.remove(call)
                                         }
                                     }
                                 }
@@ -1255,10 +1308,10 @@ class ZeroWaitRelayClient(
                             ?: fileChannel?.let { Channels.newOutputStream(it) }
                             ?: throw IllegalStateException("No writable output for ${file.name}")
                         var fileReceived = 0L
-                        val buf = ByteArray(512 * 1024)
+                        val buf = ByteArray(256 * 1024)
                         BufferedOutputStream(rawOut, 512 * 1024).use { out ->
                             var attempt = 0
-                            val maxRetries = 3
+                            val maxRetries = 4
                             while (true) {
                                 remoteFailure.get()?.let { throw IllegalStateException(it) }
                                 val streamId = "${file.index}_0_${attempt}_${System.nanoTime()}"
@@ -1304,7 +1357,7 @@ class ZeroWaitRelayClient(
                                     }
                                     attempt++
                                     out.flush()
-                                    delay(450L * attempt)
+                                    delay(400L * attempt)
                                 } finally {
                                     activePipeCalls.remove(call)
                                 }
